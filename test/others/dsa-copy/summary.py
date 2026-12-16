@@ -22,12 +22,24 @@ def check(row):
         return
     if row["freeze_delta"] or row["total_delta"]:
         raise ValueError("nonzero accounting delta")
-    if row["freeze"] != sum(row[k] for k in "BCDEFGHIJ"):
+    cpu = row.get("cpu_ns", 0)
+    if cpu < 0 or (row["mode"] != "cpu" and cpu):
+        raise ValueError("unexpected CPU copy time")
+    if row["freeze"] != sum(row[k] for k in "BCDEFGHIJ") + cpu:
         raise ValueError("overlap or gap during freeze")
     if row["total"] != row["freeze"] + sum(row[k] for k in "AKLM"):
         raise ValueError("overlap or gap outside freeze")
     if row["parent_bytes"] % 4096 or (not row["incremental"] and row["parent_bytes"]):
         raise ValueError("invalid parent reference")
+    if row["mode"] == "cpu":
+        if any(row[k] for k in ("batch", "wqs", "window", "move_max", "batch_max", "copy_wd",
+                                "batch_wd", "submissions", "retries", "G", "H", "I")):
+            raise ValueError("CPU capture reported DSA activity")
+        if row["bytes"] and not (cpu and 0 < row["tasks"] <= row["bytes"] // 4096):
+            raise ValueError("invalid CPU capture")
+        return
+    if row["mode"] != "copy":
+        raise ValueError("unknown capture mode")
     copies, groups, submits = (row[k] for k in ("copy_wd", "batch_wd", "submissions"))
     if not row["tasks"] <= copies or not copies * 4096 <= row["bytes"] <= copies * row["move_max"]:
         raise ValueError("inconsistent copy lengths")
@@ -75,6 +87,11 @@ def summarize(group):
     counts = ["bytes"]
     result = {"mode": first["mode"], "incremental": first["incremental"],
               "fallback": first.get("fallback", 0), "samples": len(group)}
+    if first["mode"] == "cpu":
+        ns.extend(STAGES)
+        counts.extend(("tasks", "parent_bytes", "submissions", "wqs"))
+        result["cpu_copy_ms"] = mean(r["cpu_ns"] for r in group) / 1e6
+        result["rpc_with_cpu_ms"] = mean(r["F"] + r["cpu_ns"] for r in group) / 1e6
     if first["mode"] == "copy":
         for k in ("batch", "window", "move_max", "batch_max", "wqs"):
             result[k] = first[k]

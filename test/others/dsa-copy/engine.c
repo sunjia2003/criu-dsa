@@ -113,11 +113,47 @@ out:
 	assert(!munmap(base, size));
 }
 
+static void check_cpu(void)
+{
+	static unsigned char src[5 * 4096] __attribute__((aligned(4096)));
+	struct dc_rpc rpc = { .cpu = 1, .first = 2, .count = 2, .offset = DC_DATA_OFFSET + 4096, .length = 12288 };
+	void *arena = mmap(NULL, rpc.offset + 16384, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+	struct dc_task *tasks = arena + DC_TASK_OFFSET;
+	unsigned int i;
+
+	assert(arena != MAP_FAILED);
+	for (i = 0; i < sizeof(src); ++i)
+		src[i] = i / 4096 + 1;
+	tasks[2] = (struct dc_task){ (u64)(uintptr_t)src, 8192, 0 };
+	tasks[3] = (struct dc_task){ (u64)(uintptr_t)(src + 16384), 4096, 0 };
+	accepted = attempts = fault = 0;
+	for (i = 0; i < 2; i++) {
+		struct dc_rpc a = rpc;
+
+		a.prefault = i;
+		assert(!dc_execute(&a, arena));
+		assert(a.result.bytes == a.length && a.result.completed == 2 && a.result.cpu_ns);
+		assert(!attempts && !accepted && !a.result.copies && !a.result.submissions);
+		assert(!memcmp(arena + a.offset, src, 8192));
+		assert(!memcmp(arena + a.offset + 8192, src + 16384, 4096));
+		assert(!((unsigned char *)arena)[a.offset - 1] && !((unsigned char *)arena)[a.offset + a.length]);
+	}
+	rpc.cfg.batch = 1;
+	assert(dc_execute(&rpc, arena));
+	rpc.cfg.batch = 0;
+	rpc.length = 8192;
+	assert(dc_execute(&rpc, arena));
+	rpc.offset = 0;
+	assert(dc_execute(&rpc, arena));
+	assert(!munmap(arena, DC_DATA_OFFSET + 4096 + 16384));
+}
+
 int main(void)
 {
 	unsigned int i, mode;
 	const u32 counts[] = { 1, 2, 31, 32, 33, 127, 128, 129, 257 };
 
+	check_cpu();
 	for (mode = 0; mode < 2; mode++)
 		for (i = 0; i < sizeof(counts) / sizeof(*counts); i++) {
 			check(counts[i], mode, 32, 4096, 0);

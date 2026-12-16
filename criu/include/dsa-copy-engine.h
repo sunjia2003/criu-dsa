@@ -49,6 +49,33 @@ static void dc_init_wd(struct dsa_hw_desc *wd, struct dsa_completion_record *cr,
 	wd->completion_addr = (unsigned long)cr;
 }
 
+/* The parasite has no libc. REP MOVSB copies a contiguous task without
+ * touching vector state. Host shmem and private pages use the same code. */
+static int dc_copy_cpu(struct dc_rpc *a, void *arena, const struct dc_task *tasks)
+{
+	struct dc_result *r = &a->result;
+	u64 begin = dc_now(), end;
+	u32 i;
+
+	for (i = 0; i < a->count; i++) {
+		const void *src = (const void *)(unsigned long)tasks[i].src_addr;
+		void *dst = arena + a->offset + r->bytes;
+		unsigned long len = tasks[i].copy_len;
+
+		if (!len || len % 4096 || tasks[i].src_addr + len < tasks[i].src_addr ||
+		    r->bytes + len > a->length)
+			return -1;
+		asm volatile("rep movsb" : "+D"(dst), "+S"(src), "+c"(len) : : "memory");
+		r->bytes += tasks[i].copy_len;
+		r->completed++;
+	}
+	end = dc_now();
+	if (!begin || end < begin || r->bytes != a->length)
+		return -1;
+	r->cpu_ns = end - begin;
+	return 0;
+}
+
 static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_window *w)
 {
 	struct dc_result *r = &a->result;
@@ -57,10 +84,15 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 	u32 pos = 0, part = 0;
 	u64 produced = 0;
 
-	if (!c->nr_wq || c->nr_wq > DC_MAX_WQS || a->cursor >= c->nr_wq ||
-	    c->move_max < 4096 || c->move_max > DC_MOVE_MAX || c->move_max % 4096 ||
-	    c->batch_max < 2 || c->batch_max > DC_BATCH_MAX ||
-	    (u64)a->first + a->count > DC_TASK_BYTES / sizeof(*tasks) ||
+	if (a->cpu) {
+		if (c->nr_wq || c->batch || a->cursor)
+			return -1;
+	} else if (!c->nr_wq || c->nr_wq > DC_MAX_WQS || a->cursor >= c->nr_wq ||
+		   c->move_max < 4096 || c->move_max > DC_MOVE_MAX || c->move_max % 4096 ||
+		   c->batch_max < 2 || c->batch_max > DC_BATCH_MAX) {
+		return -1;
+	}
+	if ((u64)a->first + a->count > DC_TASK_BYTES / sizeof(*tasks) ||
 	    a->offset < DC_DATA_OFFSET || (u64)a->offset + a->length > DC_ARENA_BYTES)
 		return -1;
 	tasks += a->first;
@@ -81,6 +113,8 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 				(void)src[k];
 		}
 	}
+	if (a->cpu)
+		return dc_copy_cpu(a, arena, tasks);
 	while (pos < a->count) {
 		u32 n = 0, groups = 0, i, accepted, submitted = 0;
 		u64 begin = dc_now(), submit, wait, end;
@@ -181,6 +215,8 @@ static inline int dc_execute(struct dc_rpc *a, void *arena)
 	u32 i = 0;
 	int ret = -1;
 
+	if (a->cpu)
+		return dc_run(a, arena, (void *)0, (void *)0);
 	if (a->cfg.nr_wq > DC_MAX_WQS)
 		return -1;
 	w = dc_map(sizeof(*w), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1);

@@ -60,7 +60,7 @@ static struct {
 	u64 limit, next, written, parent_bytes;
 	u64 start, last, frozen, thaw, published, native_us, ns[DC_NR_PHASES];
 	enum dc_phase phase;
-	bool invalid, incremental, fallback, staged, stats;
+	bool invalid, incremental, fallback, staged, stats, cpu;
 } dc;
 
 static u64 dc_now(void)
@@ -444,12 +444,13 @@ int dc_begin(pid_t pid)
 		return 0;
 	if (!mode)
 		mode = "1";
-	if ((strcmp(mode, "0") && strcmp(mode, "1")) || (batch && strcmp(batch, "0") && strcmp(batch, "1"))) {
-		pr_err("CRIU_DSA_COPY and CRIU_DSA_BATCH must be 0 or 1\n");
+	if ((strcmp(mode, "0") && strcmp(mode, "1") && strcmp(mode, "cpu")) ||
+	    (batch && strcmp(batch, "0") && strcmp(batch, "1"))) {
+		pr_err("Expected CRIU_DSA_COPY=0, 1 or cpu and CRIU_DSA_BATCH=0 or 1\n");
 		return -1;
 	}
 	dc_enabled = true;
-	dc_copying = *mode == '1';
+	dc_copying = *mode != '0';
 	dc = (typeof(dc)){ .start = start,
 			   .last = start,
 			   .pid = pid,
@@ -458,7 +459,12 @@ int dc_begin(pid_t pid)
 			   .lease = -1,
 			   .owner = -1,
 			   .state = -1 };
+	dc.cpu = !strcmp(mode, "cpu");
 	dc.cfg.batch = batch && *batch == '1';
+	if (dc.cpu && dc.cfg.batch) {
+		pr_err("CPU shared-buffer capture cannot use DSA Batch\n");
+		return -1;
+	}
 	if (!start || opts.final_state != TASK_ALIVE || !opts.track_mem || opts.stream || opts.compress_mode ||
 	    opts.auto_dedup || opts.use_page_server || opts.lazy_pages ||
 	    (dc_copying && opts.image_io_mode != IMAGE_IO_DIRECT) || (!dc_copying && dc.cfg.batch)) {
@@ -467,7 +473,7 @@ int dc_begin(pid_t pid)
 	}
 	if (dc_copying) {
 #if defined(__x86_64__) && !defined(__ILP32__)
-		if (discover(&dc.cfg))
+		if (!dc.cpu && discover(&dc.cfg))
 			return -1;
 		if (prepare_arena()) {
 			pr_perror("DSA-Copy arena setup failed");
@@ -571,6 +577,7 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 				   .data_off = DC_DATA_OFFSET,
 				   .data_bytes = dc.next - DC_DATA_OFFSET };
 	*rpc = (struct dc_rpc){ .cfg = dc.cfg,
+				.cpu = dc.cpu,
 				.cursor = dc.cursor,
 				.first = im->first,
 				.prefault = !ctl || !dc.incremental,
@@ -591,8 +598,15 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 	dc_switch(previous);
 	elapsed = dc.last - begin;
 	inner = r->build_ns + r->submit_ns + r->wait_ns;
+	if (dc.cpu) {
+		if (rpc->cursor || inner || r->copies || r->batches || r->submissions || r->retries)
+			return -1;
+		inner = r->cpu_ns;
+	} else if (rpc->cursor >= dc.cfg.nr_wq || r->cpu_ns) {
+		return -1;
+	}
 	if (ret || r->status || r->completed != dc.ntasks - im->first || r->bytes != im->length ||
-	    rpc->cursor >= dc.cfg.nr_wq || r->build_ns > elapsed || r->submit_ns > elapsed || r->wait_ns > elapsed ||
+	    r->build_ns > elapsed || r->submit_ns > elapsed || r->wait_ns > elapsed ||
 	    inner > elapsed) {
 		pr_err("DSA-Copy failed id=%lu status=%u completed=%u bytes=%llu expected=%u\n", im->id, r->status,
 		       r->completed, (unsigned long long)r->bytes, im->length);
@@ -603,6 +617,7 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 	dc.ns[DC_SUBMIT] += r->submit_ns;
 	dc.ns[DC_WAIT] += r->wait_ns;
 	dc.cursor = rpc->cursor;
+	dc.result.cpu_ns += r->cpu_ns;
 	dc.result.copies += r->copies;
 	dc.result.batches += r->batches;
 	dc.result.submissions += r->submissions;
@@ -875,12 +890,16 @@ static void report(void)
 		       (unsigned long long)dc.native_us, (unsigned long long)(dc.published - dc.thaw));
 		return;
 	}
-	pr_msg("DSA_COPY_RESULT mode=copy batch=%u incremental=%d fallback=%d wqs=%u window=%u move_max=%u batch_max=%u "
-	       "tasks=%u copy_wd=%llu batch_wd=%llu submissions=%llu retries=%llu bytes=%llu parent_bytes=%llu\n",
-	       dc.cfg.batch, dc.incremental, dc.fallback, dc.cfg.nr_wq, DC_WINDOW, dc.cfg.move_max, dc.cfg.batch_max,
+	/* CPU time is exclusive of RPC setup. G/H/I stay hardware-only. */
+	sum += dc.result.cpu_ns;
+	pr_msg("DSA_COPY_RESULT mode=%s batch=%u incremental=%d fallback=%d wqs=%u window=%u move_max=%u batch_max=%u "
+	       "tasks=%u copy_wd=%llu batch_wd=%llu submissions=%llu retries=%llu bytes=%llu parent_bytes=%llu "
+	       "cpu_ns=%llu\n",
+	       dc.cpu ? "cpu" : "copy", dc.cfg.batch, dc.incremental, dc.fallback, dc.cfg.nr_wq, dc.cpu ? 0 : DC_WINDOW,
+	       dc.cfg.move_max, dc.cfg.batch_max,
 	       dc.ntasks, (unsigned long long)dc.result.copies, (unsigned long long)dc.result.batches,
 	       (unsigned long long)dc.result.submissions, (unsigned long long)dc.result.retries,
-	       (unsigned long long)dc.written, (unsigned long long)dc.parent_bytes);
+	       (unsigned long long)dc.written, (unsigned long long)dc.parent_bytes, (unsigned long long)dc.result.cpu_ns);
 	pr_msg("DSA_COPY_NS A=%llu B=%llu C=%llu D=%llu E=%llu F=%llu G=%llu H=%llu I=%llu "
 	       "J=%llu K=%llu L=%llu M=%llu freeze=%llu total=%llu thaw_to_publish=%llu "
 	       "native_frozen_us=%llu freeze_delta=%lld total_delta=%lld\n",
