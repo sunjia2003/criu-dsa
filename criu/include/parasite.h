@@ -16,6 +16,7 @@
 #include "util-pie.h"
 #include "common/lock.h"
 #include "infect-rpc.h"
+#include "dsa-copy-abi.h"
 
 #include "images/vma.pb-c.h"
 #include "images/tty.pb-c.h"
@@ -37,6 +38,7 @@ enum {
 	PARASITE_CMD_CHECK_VDSO_MARK,
 	PARASITE_CMD_CHECK_AIOS,
 	PARASITE_CMD_DUMP_CGROUP,
+	PARASITE_CMD_DSA_COPY,
 
 	PARASITE_CMD_MAX,
 };
@@ -74,6 +76,12 @@ static inline struct parasite_vma_entry *pargs_vmas(struct parasite_dump_pages_a
 static inline struct iovec *pargs_iovs(struct parasite_dump_pages_args *a)
 {
 	return (struct iovec *)(pargs_vmas(a) + a->nr_vmas);
+}
+
+/* The two transports never need the iov and RPC regions together. */
+static inline struct dc_rpc *pargs_copy(struct parasite_dump_pages_args *a)
+{
+	return (struct dc_rpc *)pargs_iovs(a);
 }
 
 struct parasite_dump_sa_args {

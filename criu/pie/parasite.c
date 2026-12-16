@@ -26,6 +26,7 @@
 #include "asm/parasite.h"
 #include "restorer.h"
 #include "infect-pie.h"
+#include "dsa-copy.h"
 
 /*
  * PARASITE_CMD_DUMPPAGES is called many times and the parasite args contains
@@ -881,6 +882,11 @@ int parasite_daemon_cmd(int cmd, void *args)
 	int ret;
 
 	switch (cmd) {
+#if defined(__x86_64__) && !defined(__ILP32__)
+	case PARASITE_CMD_DSA_COPY:
+		ret = dsa_copy(args);
+		break;
+#endif
 	case PARASITE_CMD_DUMPPAGES:
 		ret = dump_pages(args);
 		break;

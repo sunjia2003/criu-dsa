@@ -1,0 +1,213 @@
+#ifndef __CR_DSA_COPY_ENGINE_H__
+#define __CR_DSA_COPY_ENGINE_H__
+
+#include "dsa-copy-abi.h"
+#if defined(__x86_64__) && !defined(__ILP32__)
+#include <linux/idxd.h>
+
+#define DC_TIMEOUT_NS 5000000000ULL
+
+/* Map separately: neither the descriptor lists nor the completion records
+ * fit the parasite stack. All batch children have completion records. */
+struct dc_window {
+	struct dsa_hw_desc copy[DC_WINDOW] __attribute__((aligned(64)));
+	struct dsa_hw_desc outer[DC_WINDOW / 2] __attribute__((aligned(64)));
+	struct dsa_completion_record done[DC_WINDOW] __attribute__((aligned(32)));
+	struct dsa_completion_record group[DC_WINDOW / 2] __attribute__((aligned(32)));
+};
+
+static inline int dc_expired(u64 start, u32 *spins)
+{
+	asm volatile("pause" ::: "memory");
+	if (++*spins % 4096)
+		return 0;
+	return !start || dc_now() - start >= DC_TIMEOUT_NS;
+}
+
+static int dc_wait(struct dsa_completion_record *cr, u64 start, struct dc_result *res)
+{
+	u32 spins = 0;
+	unsigned char status;
+
+	while (!(status = __atomic_load_n(&cr->status, __ATOMIC_ACQUIRE))) {
+		if (dc_expired(start, &spins))
+			return -1;
+	}
+	if (DSA_COMP_STATUS(status) != DSA_COMP_SUCCESS) {
+		res->status = status;
+		return -1;
+	}
+	return 0;
+}
+
+static void dc_init_wd(struct dsa_hw_desc *wd, struct dsa_completion_record *cr, u32 opcode)
+{
+	*wd = (struct dsa_hw_desc){};
+	*cr = (struct dsa_completion_record){};
+	wd->opcode = opcode;
+	wd->flags = IDXD_OP_FLAG_CRAV | IDXD_OP_FLAG_RCR;
+	wd->completion_addr = (unsigned long)cr;
+}
+
+static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_window *w)
+{
+	struct dc_result *r = &a->result;
+	const struct dc_config *c = &a->cfg;
+	const struct dc_task *tasks = arena + DC_TASK_OFFSET;
+	u32 pos = 0, part = 0;
+	u64 produced = 0;
+
+	if (!c->nr_wq || c->nr_wq > DC_MAX_WQS || a->cursor >= c->nr_wq ||
+	    c->move_max < 4096 || c->move_max > DC_MOVE_MAX || c->move_max % 4096 ||
+	    c->batch_max < 2 || c->batch_max > DC_BATCH_MAX ||
+	    (u64)a->first + a->count > DC_TASK_BYTES / sizeof(*tasks) ||
+	    a->offset < DC_DATA_OFFSET || (u64)a->offset + a->length > DC_ARENA_BYTES)
+		return -1;
+	tasks += a->first;
+	/* Match the full system's first-touch policy for full capture.
+	 * Shared mappings newly mapped in the host also need source PTEs.
+	 * These reads belong to setup, outside WD construction. */
+	if (a->prefault) {
+		u32 i;
+
+		for (i = 0; i < a->count; i++) {
+			const volatile unsigned char *src = (void *)(unsigned long)tasks[i].src_addr;
+			u64 k;
+
+			if (!tasks[i].copy_len || tasks[i].copy_len % 4096 ||
+			    tasks[i].copy_len > a->length || tasks[i].src_addr + tasks[i].copy_len < tasks[i].src_addr)
+				return -1;
+			for (k = 0; k < tasks[i].copy_len; k += 4096)
+				(void)src[k];
+		}
+	}
+	while (pos < a->count) {
+		u32 n = 0, groups = 0, i, accepted, submitted = 0;
+		u64 begin = dc_now(), submit, wait, end;
+		int failed = 0;
+
+		while (n < DC_WINDOW && pos < a->count) {
+			struct dsa_hw_desc *wd = &w->copy[n];
+			const struct dc_task *task = &tasks[pos];
+			u32 len = task->copy_len - part;
+
+			if (!len || len % 4096 || task->src_addr + task->copy_len < task->src_addr)
+				return -1;
+			if (len > c->move_max)
+				len = c->move_max;
+			if (produced + len > a->length)
+				return -1;
+			dc_init_wd(wd, &w->done[n], DSA_OPCODE_MEMMOVE);
+			wd->src_addr = task->src_addr + part;
+			wd->dst_addr = (unsigned long)arena + a->offset + produced;
+			wd->xfer_size = len;
+			produced += len;
+			part += len;
+			if (part == task->copy_len) {
+				pos++;
+				part = 0;
+			}
+			n++;
+		}
+		for (i = 0; c->batch && i + 1 < n; i += c->batch_max) {
+			struct dsa_hw_desc *wd = &w->outer[groups];
+
+			dc_init_wd(wd, &w->group[groups++], DSA_OPCODE_BATCH);
+			wd->desc_list_addr = (unsigned long)&w->copy[i];
+			wd->desc_count = n - i < c->batch_max ? n - i : c->batch_max;
+		}
+		/* Publish the entire window before the first doorbell. */
+		asm volatile("sfence" ::: "memory");
+		submit = dc_now();
+		for (i = 0; i < n;) {
+			struct dsa_hw_desc *wd = c->batch && n - i > 1 ?
+							 &w->outer[i / c->batch_max] :
+							 &w->copy[i];
+			u32 spins = 0;
+
+			while (dc_enqueue(portals[a->cursor], wd)) {
+				r->retries++;
+				if (dc_expired(submit, &spins)) {
+					failed = 1;
+					goto drain;
+				}
+			}
+			a->cursor = (a->cursor + 1) % c->nr_wq;
+			r->submissions++;
+			if (wd->opcode == DSA_OPCODE_BATCH) {
+				submitted++;
+				i += wd->desc_count;
+			} else {
+				i++;
+			}
+		}
+drain:
+		wait = dc_now();
+		accepted = i;
+		/* Even on error, reap all accepted units before tearing down the
+		 * portals. Failed batches may leave unexecuted children. */
+		for (i = 0; i < submitted; i++)
+			if (dc_wait(&w->group[i], wait, r) ||
+			    w->group[i].descs_completed != w->outer[i].desc_count)
+				failed = 1;
+		for (i = 0; i < accepted; i++) {
+			if (c->batch && failed && i < groups * c->batch_max)
+				continue;
+			if (dc_wait(&w->done[i], wait, r))
+				failed = 1;
+			else
+				r->bytes += w->copy[i].xfer_size;
+		}
+		end = dc_now();
+		if (failed || !begin || submit < begin || wait < submit || end < wait)
+			return -1;
+		r->copies += n;
+		r->batches += groups;
+		r->build_ns += submit - begin;
+		r->submit_ns += wait - submit;
+		r->wait_ns += end - wait;
+	}
+	r->completed = pos;
+	return produced == a->length && r->bytes == produced ? 0 : -1;
+}
+
+/* A shared WQ must be opened in the submitting address space (SVA/PASID).
+ * Keep the arena and completion records mapped until after all WQ closes. */
+static inline int dc_execute(struct dc_rpc *a, void *arena)
+{
+	struct dc_window *w;
+	void *portals[DC_MAX_WQS];
+	int fds[DC_MAX_WQS];
+	u32 i = 0;
+	int ret = -1;
+
+	if (a->cfg.nr_wq > DC_MAX_WQS)
+		return -1;
+	w = dc_map(sizeof(*w), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1);
+	if (!w)
+		return -1;
+	for (; i < a->cfg.nr_wq; i++) {
+		fds[i] = dc_open(a->cfg.paths[i]);
+		if (fds[i] < 0)
+			goto out;
+		portals[i] = dc_map(4096, PROT_WRITE, MAP_SHARED | MAP_POPULATE, fds[i]);
+		if (!portals[i]) {
+			dc_close(fds[i]);
+			goto out;
+		}
+	}
+	ret = dc_run(a, arena, portals, w);
+out:
+	while (i) {
+		i--;
+		if (dc_unmap(portals[i], 4096))
+			ret = -1;
+		if (dc_close(fds[i]))
+			ret = -1;
+	}
+	if (dc_unmap(w, sizeof(*w)))
+		ret = -1;
+	return ret;
+}
+#endif
+#endif
