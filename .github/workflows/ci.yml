@@ -1,6 +1,10 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  push:
+    branches-ignore: ['baseline/dsa-copy']
+    tags: ['**']
+  pull_request:
 
 # Cancel any preceding run on the pull request.
 concurrency:
