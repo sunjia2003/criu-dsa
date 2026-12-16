@@ -1,0 +1,68 @@
+# DSA-Copy 串行基线
+
+基于上游 CRIU v4.3.1（3ce556b7e）。用于持续运行应用的本地整页检查点。选页、软脏位重置、父镜像引用和恢复沿用 CRIU。硬件数据操作只有 Memory Move。没有并行扫描、后台写出、页内差分或常驻内存检查点。
+
+## 运行
+
+两项环境变量都不设置时走原生流程。选择下表中的一行，在每一组独立的负载上运行相同的 dump 命令。只设置 CRIU_DSA_BATCH 也会启用 DSA-Copy。
+
+| CRIU_DSA_COPY | CRIU_DSA_BATCH | 行为 |
+|---|---|---|
+| 0 | 不设置 | 原生搬运和冻结顺序，增加相同的同步及发布步骤 |
+| 1 | 0 或不设置 | 逐条提交，整个窗口提交后再等待 |
+| 1 | 1 | 批量提交，整个窗口提交后再等待。仅余一条时直接提交 |
+
+从源码根目录执行。PID 是已运行的目标进程。OUT 指向持久文件系统中已创建的实验目录。每轮使用新的镜像目录。下面的两轮分别在应用初始状态和发生变化后执行。
+
+~~~bash
+make -j6 criu
+export CRIU_DSA_COPY=1 CRIU_DSA_BATCH=1
+mkdir "$OUT/1" "$OUT/2"
+./criu/criu dump -t "$PID" -R --track-mem --image-io-mode direct \
+    -D "$OUT/1" -v4 -o dump.log > "$OUT/cp1.log"
+# 让应用处理下一段输入，确认上一轮成功后再发起下一轮。
+./criu/criu dump -t "$PID" -R --track-mem --image-io-mode direct \
+    -D "$OUT/2" --prev-images-dir ../1 -v4 -o dump.log > "$OUT/cp2.log"
+python3 test/others/dsa-copy/summary.py "$OUT/cp1.log" "$OUT/cp2.log"
+~~~
+
+保留应用本身需要的 CRIU 参数。两组采用相同的 NUMA 绑定、内存策略和输入。恢复时保留整条父链，使用原生 criu restore。比较不同组时应分别启动应用，各自从首次全量开始。
+
+## 执行顺序
+
+1. 冻结前发现同时支持 Memory Move 和 Batch 的共享用户 WQ。按设备内队列序号、设备编号交错排列。两组使用同一筛选规则。主机及目标进程都必须能打开这些设备，目标地址空间自行建立 WQ 映射。
+2. 本地使用 4 GiB 的 1 GiB HugeTLB memfd，按 MAP_SHARED 和 MAP_POPULATE 映射。外部分配沿用 daemon_memfd 数据、所有者和租约 FD，包括 CRIU_DSA_ARENA_FD、OWNER_FD、LOCK_FD、BACKEND、SIZE、ID、TASK、GENERATION 和可选 EPOCH，均使用 CRIU_DSA_ARENA_ 前缀。CRIU_DSA_REQUIRE_ARENA=1 要求复用外部缓冲区。日志记录分配方式、布局和可读的 NUMA 映射。
+3. 为头部及 64 个槽位预留空间，接着是 16 MiB 的任务区，页面区按 4 KiB 对齐。末尾保留 4 KiB、8 MiB 和默认 88 MiB 元数据空间。CRIU_DSA_FG_META_REGION_BYTES 只调整预留量。容量不足直接报错。
+4. 冻结后按原生条件选页，每 512 次扫描决策集中生成区间。PE_PARENT 只占页映射条目。相邻且属性兼容的 PE_PRESENT 页合并成任务。每个地址空间扫描完后只发一次同步 RPC。CRIU 已经映射的共享内存由主机用同一提交器同步处理。独立辅助进程中无法保留的共享内存计划会报错。
+5. 每窗口至多 128 个 Copy WD，单条至多 128 KiB，每批至多 32 条，传输和批量上限取所有可用 WQ 的共同限制。构建完本窗口再提交。仅当提交成功时推进轮询游标，跨窗口、跨地址空间延续。忙时在原队列重试，按窗口检查超时。逐条核对完成状态、批内完成数和总长度。
+6. 全部捕获及必要进程状态采集完成后解冻。主线程按页映射顺序从缓冲区直接写 pages 文件，检查 O_DIRECT、STATX_DIOALIGN、短写和 fsync。页映射、其余镜像、stats-dump 与目录也同步。最后以原子更名发布 inventory.img，完成目录同步后才登记成功。使用本地支持同步语义的存储。禁用压缩、流式输出、去重、懒迁移和 page server。
+7. /run/criu-dsa-copy.PID 用于互斥并记录上一次成功发布的进程和镜像标识。开始新一轮时使旧标识失效。失败时撤销本轮 inventory，不能用它作父镜像。若请求的父镜像与有效标识不符，本轮删除新目录中的父链接并强制全量，输出 fallback=1。避免其他工具同时重置目标的软脏位。恢复不依赖该运行时文件。
+
+## 计时核对
+
+成功时输出 DSA_COPY_RESULT 与 DSA_COPY_NS。原生同步对照输出 DSA_NATIVE_NS，保留原生冻结期间的页面写入。统计从 cr_dump_tasks 入口开始，到本轮发布及资源释放完毕、输出计时之前结束。外部调度与 CDP 发布耗时单独记录。
+
+| 阶段 | 范围 |
+|---|---|
+| A | 请求开始至 TIME_FROZEN 起点，含设备发现、缓冲区准备和停进程 |
+| B、C | 非内存上下文采集、VMA 收集 |
+| D、E | 扫描并选择页面、生成逻辑区间与任务 |
+| F | 同步 RPC 减去其内 G、H、I，含映射、全量源页预触及清理 |
+| G、H、I | 构建窗口、提交及重试、最后一次提交后等待与检查 |
+| J | 其余冻结操作，含权限与脏页重置、主机共享映射管理和解冻 |
+| K、L | pages 写入及同步、解冻后的元数据写入及同步 |
+| M | 其余解冻后操作，含文件关闭、目录同步、发布及释放缓冲区 |
+
+按 CLOCK_MONOTONIC 累计纳秒。每轮独立校验 freeze 等于 B 至 J 之和、total 等于 A 加 freeze 再加 K 至 M，两项差值应为零。native_frozen_us 来自原生 TIME_FROZEN 的微秒计时。thaw_to_publish 截止到发布，K+L+M 还包含随后的清理。
+
+汇总脚本按配置区分首次全量、增量和回退全量，输出均值。C+D 表示 VMA 收集和定位脏页。E+G 表示从选页到构建 WD 的准备。H+I 表示提交到检查完成的墙钟时间，硬件可能已在 H 执行。K/total 表示整页写入及其同步占比，包含元数据时用 (K+L)/total。
+
+## 提交器自测
+
+下面的独立测试用可控的完成记录覆盖单条、尾批、跨窗口轮询、重试、超时和错误。生产程序没有软件搬运回退。
+
+~~~bash
+cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
+    -iquote criu/include test/others/dsa-copy/engine.c -o /tmp/dsa-copy-test
+/tmp/dsa-copy-test
+~~~
