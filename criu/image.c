@@ -8,6 +8,7 @@
 #include "cr_options.h"
 #include "imgset.h"
 #include "image.h"
+#include "dsa-copy.h"
 #include "pstree.h"
 #include "stats.h"
 #include "cgroup.h"
@@ -658,7 +659,10 @@ struct cr_img *open_image_at(int dfd, int type, unsigned long flags, ...)
 	oflags = flags | imgset_template[type].oflags;
 
 	va_start(args, flags);
-	vsnprintf(path, PATH_MAX, imgset_template[type].fmt, args);
+	if (dc_enabled && type == CR_FD_INVENTORY && (flags & O_CREAT))
+		strcpy(path, DC_PENDING);
+	else
+		vsnprintf(path, PATH_MAX, imgset_template[type].fmt, args);
 	va_end(args);
 
 	if (lazy) {
@@ -778,6 +782,10 @@ static int do_open_image(struct cr_img *img, int dfd, int type, unsigned long of
 	}
 
 	img->_x.fd = ret;
+	if (dc_enabled && (flags & O_CREAT) && dc_track_fd(type, ret)) {
+		bfd_setraw(&img->_x);
+		return -1;
+	}
 	if (oflags & O_NOBUF)
 		bfd_setraw(&img->_x);
 	else {

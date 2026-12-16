@@ -12,6 +12,7 @@
 #include "cr_options.h"
 #include "kerndat.h"
 #include "stats.h"
+#include "dsa-copy.h"
 #include "page-pipe.h"
 #include "page-xfer.h"
 #include "rst-malloc.h"
@@ -765,6 +766,57 @@ static int next_data_segment(int fd, unsigned long pfn, unsigned long *next_data
 	return 0;
 }
 
+/* Shared mappings already have a host address. Use the same hardware
+ * window engine, with relative offsets in the standard shmem pagemap. */
+static int copy_one_shmem(int fd, void *addr, struct shmem_info *si, unsigned long nrpages)
+{
+	struct dc_image *im;
+	struct dc_rpc rpc;
+	unsigned long first, data = 0, hole = 0, present = 0, skipped = 0;
+	unsigned char flags[512];
+	int parent = check_parent_page_xfer(CR_FD_SHMEM_PAGEMAP, si->shmid);
+
+	if (parent < 0 || dc_new_image(CR_FD_SHMEM_PAGEMAP, si->shmid, &im))
+		return -1;
+	for (first = 0; first < nrpages; first += sizeof(flags)) {
+		unsigned long i, n = min(nrpages - first, sizeof(flags));
+
+		dc_switch(DC_SCAN);
+		for (i = 0; i < n; i++) {
+			unsigned long pfn = first + i;
+			unsigned int state = PST_DONT_DUMP;
+
+			if (fd >= 0 && pfn >= hole && next_data_segment(fd, pfn, &data, &hole))
+				return -1;
+			if (si->pstate_map && is_shmem_tracking_en())
+				state = get_pstate(si->pstate_map, pfn);
+			if (state == PST_DONT_DUMP)
+				state = pfn < data ? PST_ZERO : PST_DIRTY;
+			if (state == PST_ZERO)
+				flags[i] = 0;
+			else if (parent && page_in_parent(state == PST_DIRTY)) {
+				flags[i] = PE_PARENT;
+				skipped++;
+			} else {
+				flags[i] = PE_PRESENT;
+				present++;
+			}
+		}
+		dc_switch(DC_PLAN);
+		for (i = 0; i < n; i++) {
+			u64 offset = (first + i) * PAGE_SIZE;
+
+			if (flags[i] && dc_append(im, offset, (unsigned long)addr + offset, flags[i]))
+				return -1;
+		}
+	}
+	dc_switch(DC_FROZEN_OTHER);
+	cnt_add(CNT_SHPAGES_SCANNED, nrpages);
+	cnt_add(CNT_SHPAGES_SKIPPED_PARENT, skipped);
+	cnt_add(CNT_SHPAGES_WRITTEN, present);
+	return dc_capture(im, NULL, &rpc);
+}
+
 static int do_dump_one_shmem(int fd, void *addr, struct shmem_info *si)
 {
 	struct page_pipe *pp;
@@ -774,6 +826,9 @@ static int do_dump_one_shmem(int fd, void *addr, struct shmem_info *si)
 	unsigned long pages[2] = {};
 
 	nrpages = (si->size + PAGE_SIZE - 1) / PAGE_SIZE;
+
+	if (dc_copying)
+		return copy_one_shmem(fd, addr, si, nrpages);
 
 	pp = create_page_pipe((nrpages + 1) / 2, NULL, PP_CHUNK_MODE);
 	if (!pp)

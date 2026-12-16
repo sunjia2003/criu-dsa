@@ -7,6 +7,7 @@
 #include "rst-malloc.h"
 #include "protobuf.h"
 #include "stats.h"
+#include "dsa-copy.h"
 #include "util.h"
 #include "image.h"
 #include "images/stats.pb-c.h"
@@ -94,6 +95,8 @@ void timing_start(int t)
 
 	tm = get_timing(t);
 	gettimeofday(&tm->start, NULL);
+	if (t == TIME_FROZEN && dc_enabled)
+		dc_freeze(true);
 }
 
 void timing_stop(int t)
@@ -107,7 +110,11 @@ void timing_stop(int t)
 
 	tm = get_timing(t);
 	gettimeofday(&now, NULL);
+	if (t == TIME_FROZEN && dc_enabled)
+		dc_freeze(false);
 	timeval_accumulate(&tm->start, &now, &tm->total);
+	if (t == TIME_FROZEN && dc_enabled)
+		dc_check_native((u64)tm->total.tv_sec * USEC_PER_SEC + tm->total.tv_usec);
 }
 
 static void encode_time(int t, u_int32_t *to)

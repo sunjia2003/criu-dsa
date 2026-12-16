@@ -66,6 +66,7 @@
 #include "compression.h"
 #include "kerndat.h"
 #include "stats.h"
+#include "dsa-copy.h"
 #include "mem.h"
 #include "page-pipe.h"
 #include "posix-timer.h"
@@ -1439,7 +1440,9 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 	if (ret < 0)
 		goto err;
 
+	dc_switch(DC_VMA);
 	ret = collect_mappings(pid, &vmas, dump_filemap);
+	dc_switch(DC_CONTEXT);
 	if (ret) {
 		pr_err("Collect mappings (pid: %d) failed with %d\n", pid, ret);
 		goto err;
@@ -1562,7 +1565,9 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 	mdc.stat = &pps_buf;
 	mdc.parent_ie = parent_ie;
 
+	dc_switch(DC_FROZEN_OTHER);
 	ret = parasite_dump_pages_seized(item, &vmas, &mdc, parasite_ctl);
+	dc_switch(DC_CONTEXT);
 	if (ret)
 		goto err_cure;
 
@@ -1910,7 +1915,7 @@ static int cr_dump_finish(int ret)
 
 	cgp_fini();
 
-	if (!ret) {
+	if (!ret && !dc_enabled) {
 		/*
 		 * It might be a migration case, where we're asked
 		 * to dump everything, then some script transfer
@@ -1959,7 +1964,7 @@ static int cr_dump_finish(int ret)
 		ret = cr_lazy_mem_dump();
 
 	if (arch_set_thread_regs(root_item, true) < 0)
-		return -1;
+		return dc_finish(-1);
 
 	plugin_ret = run_plugins_all(DUMP_FINISH, ret ?: post_dump_ret);
 	if (plugin_ret && plugin_ret != -ENOTSUP) {
@@ -1995,6 +2000,15 @@ static int cr_dump_finish(int ret)
 	free_userns_data();
 
 	close_service_fd(CR_PROC_FD_OFF);
+	if (!ret && dc_enabled)
+		ret = dc_publish();
+	if (!ret && dc_enabled) {
+		post_dump_ret = run_scripts(ACT_POST_DUMP);
+		if (post_dump_ret && WIFEXITED(post_dump_ret))
+			post_dump_ret = WEXITSTATUS(post_dump_ret);
+	}
+	if (dc_enabled && (ret || post_dump_ret))
+		dc_abort();
 	close_image_dir();
 
 	if (ret || post_dump_ret) {
@@ -2004,10 +2018,11 @@ static int cr_dump_finish(int ret)
 		}
 		pr_err("Dumping FAILED.\n");
 	} else {
-		write_stats(DUMP_STATS);
+		if (!dc_enabled)
+			write_stats(DUMP_STATS);
 		pr_info("Dumping finished successfully\n");
 	}
-	return post_dump_ret ?: (ret != 0);
+	return dc_finish(post_dump_ret ?: (ret != 0));
 }
 
 int cr_dump_tasks(pid_t pid)
@@ -2017,6 +2032,9 @@ int cr_dump_tasks(pid_t pid)
 	struct pstree_item *item;
 	int ret;
 	int exit_code = -1;
+
+	if (dc_begin(pid))
+		return dc_finish(-1);
 
 	kerndat_warn_about_madv_guards();
 
@@ -2120,9 +2138,11 @@ int cr_dump_tasks(pid_t pid)
 		goto err;
 
 	for_each_pstree_item(item) {
+		dc_switch(DC_CONTEXT);
 		if (dump_one_task(item, parent_ie))
 			goto err;
 	}
+	dc_switch(DC_FROZEN_OTHER);
 
 	/*
 	 * This hook finalizes global device state. Run every implementation so

@@ -30,6 +30,7 @@ static inline void bfd_setraw(struct bfd *b)
 
 int bfdopenr(struct bfd *f);
 int bfdopenw(struct bfd *f);
+int bflush(struct bfd *bfd);
 void bclose(struct bfd *f);
 char *breadline(struct bfd *f);
 char *breadchr(struct bfd *f, char c);

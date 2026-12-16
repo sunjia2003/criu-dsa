@@ -27,6 +27,7 @@
 #include "parasite-syscall.h"
 #include "rst_info.h"
 #include "stats.h"
+#include "dsa-copy.h"
 #include "tls.h"
 #include "pagemap-block.h"
 #include "compression.h"
@@ -740,7 +741,7 @@ static int write_pages_loc(struct page_xfer *xfer, int p, unsigned long len)
 			 * only whole pages were spliced so far, so the file
 			 * offset stays block-aligned across the switch.
 			 */
-			if (xfer->pi_use_direct && (errno == EFAULT || errno == EINVAL)) {
+			if (!dc_enabled && xfer->pi_use_direct && (errno == EFAULT || errno == EINVAL)) {
 				pr_warn("splice() rejected O_DIRECT on the pages image, falling back to buffered I/O\n");
 				if (clear_o_direct(img_fd) < 0) {
 					pr_perror("Unable to clear O_DIRECT on the pages image");
@@ -956,8 +957,14 @@ int open_page_xfer(struct page_xfer *xfer, int fd_type, unsigned long img_id)
 	 * back to buffered I/O otherwise; if fcntl() fails the fd stays
 	 * buffered.
 	 */
-	if (opts.image_io_mode == IMAGE_IO_DIRECT && !opts.stream && !opts.compress_mode)
+	if (opts.image_io_mode == IMAGE_IO_DIRECT && !opts.stream && !opts.compress_mode) {
 		xfer->pi_use_direct = (set_o_direct(img_raw_fd(xfer->pi)) == 0);
+		if (dc_enabled && !xfer->pi_use_direct) {
+			pr_err("DSA-Copy measurement requires direct page I/O\n");
+			xfer->close(xfer);
+			return -1;
+		}
+	}
 
 	return 0;
 }

@@ -1,0 +1,926 @@
+#include <sys/file.h>
+#include <sys/syscall.h>
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/vfs.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/magic.h>
+#include <linux/memfd.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "types.h"
+#include "util.h"
+#include "cr_options.h"
+#include "image.h"
+#include "page-xfer.h"
+#include "servicefd.h"
+#include "stats.h"
+#include "parasite.h"
+#include "parasite-syscall.h"
+#include "compel/infect-util.h"
+#include "page.h"
+#include "pstree.h"
+#include "log.h"
+#include "dsa-copy.h"
+
+bool dc_enabled, dc_copying;
+
+struct dc_range {
+	u64 address;
+	u32 length, flags;
+};
+
+struct dc_image {
+	struct dc_image *next;
+	struct dc_range *ranges;
+	unsigned long id;
+	int type;
+	enum dc_phase origin;
+	u32 nr, capacity, first, offset, length;
+};
+
+struct dc_identity {
+	u64 proc, device, inode;
+};
+
+static struct {
+	pid_t pid, host;
+	int fd, state, owner, lease;
+	void *arena;
+	struct dc_config cfg;
+	struct dc_result result;
+	struct dc_image *head, *tail;
+	u32 cursor, ntasks;
+	u64 limit, next, written, parent_bytes;
+	u64 start, last, frozen, thaw, published, native_us, ns[DC_NR_PHASES];
+	enum dc_phase phase;
+	bool invalid, incremental, fallback, staged, stats;
+} dc;
+
+static u64 dc_now(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts))
+		return 0;
+	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+static void account(enum dc_phase next, u64 now)
+{
+	if (now < dc.last)
+		dc.invalid = true;
+	dc.ns[dc.phase] += now - dc.last;
+	dc.last = now;
+	dc.phase = next;
+}
+
+void dc_switch(enum dc_phase next)
+{
+	if (dc_enabled)
+		account(next, dc_now());
+}
+
+void dc_check_native(u64 usec)
+{
+	dc.native_us = usec;
+}
+
+void dc_freeze(bool enter)
+{
+	if (!dc_enabled)
+		return;
+	if (enter) {
+		dc.frozen = dc_now();
+		account(DC_CONTEXT, dc.frozen);
+	} else {
+		dc.thaw = dc_now();
+		account(DC_FINISH, dc.thaw);
+	}
+}
+
+#if defined(__x86_64__) && !defined(__ILP32__)
+#include <cpuid.h>
+#include "dsa-copy-portal.h"
+static void *dc_map(unsigned long len, int prot, int flags, int fd)
+{
+	void *addr = mmap(NULL, len, prot, flags, fd, 0);
+	return addr == MAP_FAILED ? NULL : addr;
+}
+#define dc_open(path) open(path, O_RDWR | O_CLOEXEC)
+#define dc_close      close
+#define dc_unmap      munmap
+#include "dsa-copy-engine.h"
+
+struct dc_queue {
+	unsigned int dev, q, rank;
+};
+
+static int queue_order(const void *a, const void *b)
+{
+	const struct dc_queue *x = a, *y = b;
+
+	if (x->rank != y->rank)
+		return x->rank < y->rank ? -1 : 1;
+	if (x->dev != y->dev)
+		return x->dev < y->dev ? -1 : 1;
+	return (x->q > y->q) - (x->q < y->q);
+}
+
+#define DC_SYSFS "/sys/bus/dsa/devices"
+
+static int attribute(const char *wq, const char *key, char *buf)
+{
+	char path[256];
+	int fd, n;
+
+	if (snprintf(path, sizeof(path), DC_SYSFS "/%s/%s", wq, key) >= sizeof(path))
+		return -1;
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	n = read(fd, buf, 127);
+	close(fd);
+	if (n <= 0)
+		return -1;
+	buf[n - (buf[n - 1] == '\n')] = 0;
+	return 0;
+}
+
+static int discover(struct dc_config *cfg)
+{
+	struct dc_queue queues[DC_MAX_WQS];
+	unsigned int a, b, c, d, i, j;
+	struct dirent *entry;
+	DIR *dir;
+
+	if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(c & (1U << 29))) {
+		pr_err("DSA-Copy needs ENQCMD\n");
+		return -1;
+	}
+	dir = opendir(DC_SYSFS);
+	if (!dir) {
+		pr_perror("DSA-Copy cannot open DSA sysfs");
+		return -1;
+	}
+	cfg->move_max = DC_MOVE_MAX;
+	cfg->batch_max = DC_BATCH_MAX;
+	while ((entry = readdir(dir))) {
+		struct dc_queue q = {};
+		char buf[128], dev[32], path[64], extra;
+		const char *wq = entry->d_name;
+		unsigned long size, batch, ops;
+
+		if (sscanf(wq, "wq%u.%u%c", &q.dev, &q.q, &extra) != 2)
+			continue;
+		snprintf(dev, sizeof(dev), "dsa%u", q.dev);
+		snprintf(path, sizeof(path), "/dev/dsa/wq%u.%u", q.dev, q.q);
+		if (attribute(dev, "state", buf) || strcmp(buf, "enabled") || attribute(wq, "state", buf) ||
+		    strcmp(buf, "enabled") || attribute(wq, "type", buf) || strcmp(buf, "user") ||
+		    attribute(wq, "mode", buf) || strcmp(buf, "shared") || access(path, R_OK | W_OK) ||
+		    attribute(wq, "max_transfer_size", buf))
+			continue;
+		size = strtoul(buf, NULL, 0) & ~4095UL;
+		if (size < 4096 || attribute(wq, "max_batch_size", buf))
+			continue;
+		batch = strtoul(buf, NULL, 0);
+		if (batch < 2 || (attribute(wq, "op_config", buf) && attribute(dev, "op_cap", buf)))
+			continue;
+		ops = strtoul(strrchr(buf, ',') ? strrchr(buf, ',') + 1 : buf, NULL, 16);
+		/* The two runs must use exactly the same eligible WQs. */
+		if ((ops & 0xa) != 0xa)
+			continue;
+		if (cfg->nr_wq == DC_MAX_WQS) {
+			closedir(dir);
+			pr_err("Too many DSA queues\n");
+			return -1;
+		}
+		queues[cfg->nr_wq++] = q;
+		if (size < cfg->move_max)
+			cfg->move_max = size;
+		if (batch < cfg->batch_max)
+			cfg->batch_max = batch;
+	}
+	closedir(dir);
+	if (!cfg->nr_wq) {
+		pr_err("No enabled shared user DSA WQ with Memory Move and Batch\n");
+		return -1;
+	}
+	for (i = 0; i < cfg->nr_wq; i++)
+		for (j = 0; j < cfg->nr_wq; j++)
+			if (queues[j].dev == queues[i].dev && queues[j].q < queues[i].q)
+				queues[i].rank++;
+	qsort(queues, cfg->nr_wq, sizeof(*queues), queue_order);
+	for (i = 0; i < cfg->nr_wq; i++) {
+		if (snprintf(cfg->paths[i], sizeof(cfg->paths[i]), "/dev/dsa/wq%u.%u", queues[i].dev, queues[i].q) >=
+		    sizeof(cfg->paths[i]))
+			return -1;
+		pr_info("DSA_COPY_WQ index=%u path=%s\n", i, cfg->paths[i]);
+	}
+	return 0;
+}
+
+static int read_number(const char *name, unsigned long max_value, unsigned long *value)
+{
+	const char *arg = getenv(name);
+	char *end;
+
+	if (!arg || !*arg || *arg == '-')
+		return -1;
+	errno = 0;
+	*value = strtoul(arg, &end, 10);
+	return errno || *end || *value > max_value ? -1 : 0;
+}
+
+static int inherited_fd(const char *name)
+{
+	unsigned long num;
+	struct stat st;
+
+	if (read_number(name, INT_MAX, &num) || num < 3 || fstat(num, &st) || !S_ISREG(st.st_mode))
+		return -1;
+	return num;
+}
+
+static int external_arena(void)
+{
+	const char *backend = getenv("CRIU_DSA_ARENA_BACKEND"), *id = getenv("CRIU_DSA_ARENA_ID");
+	const char *task = getenv("CRIU_DSA_ARENA_TASK");
+	int seals, required = F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+	struct statfs fs;
+	struct stat st;
+	unsigned long size, generation, epoch = 0;
+	char identity[64];
+
+	dc.fd = inherited_fd("CRIU_DSA_ARENA_FD");
+	dc.owner = inherited_fd("CRIU_DSA_ARENA_OWNER_FD");
+	dc.lease = inherited_fd("CRIU_DSA_ARENA_LOCK_FD");
+	if (dc.fd < 0 || dc.owner < 0 || dc.lease < 0 || dc.fd == dc.owner || dc.fd == dc.lease ||
+	    dc.owner == dc.lease || !task || !*task || !backend || strcmp(backend, "daemon_memfd") ||
+	    read_number("CRIU_DSA_ARENA_SIZE", DC_ARENA_BYTES, &size) || size != DC_ARENA_BYTES ||
+	    read_number("CRIU_DSA_ARENA_GENERATION", ULONG_MAX, &generation) || !generation ||
+	    (getenv("CRIU_DSA_ARENA_EPOCH") && (read_number("CRIU_DSA_ARENA_EPOCH", ULONG_MAX, &epoch) || !epoch)) ||
+	    fstat(dc.fd, &st) || st.st_size != size || fstatfs(dc.fd, &fs) || fs.f_type != HUGETLBFS_MAGIC ||
+	    fs.f_bsize != (1UL << 30))
+		return -1;
+	seals = fcntl(dc.fd, F_GET_SEALS);
+	snprintf(identity, sizeof(identity), "%llu:%llu", (unsigned long long)st.st_dev, (unsigned long long)st.st_ino);
+	if (seals < 0 || (seals & required) != required || !id || !strrchr(id, '/') || strrchr(id, '/') == id ||
+	    strcmp(strrchr(id, '/') + 1, identity))
+		return -1;
+	if (fcntl(dc.owner, F_SETFD, FD_CLOEXEC) || fcntl(dc.lease, F_SETFD, FD_CLOEXEC) ||
+	    fcntl(dc.fd, F_SETFD, FD_CLOEXEC))
+		return -1;
+	pr_info("DSA_COPY_LEASE task=%s generation=%lu epoch=%lu id=%s\n", task, generation, epoch, id);
+	return 0;
+}
+
+static int prepare_arena(void)
+{
+	bool external = getenv("CRIU_DSA_ARENA_FD") != NULL;
+	unsigned long meta = 88UL << 20;
+	char *line = NULL;
+	size_t len = 0;
+	FILE *maps;
+
+	if (getenv("CRIU_DSA_FG_META_REGION_BYTES") &&
+	    (read_number("CRIU_DSA_FG_META_REGION_BYTES", 512UL << 20, &meta) || meta < (32UL << 20)))
+		return -1;
+	dc.next = DC_DATA_OFFSET;
+	dc.limit = DC_ARENA_BYTES - 4096 - (8UL << 20) - ((meta + 4095) & ~4095UL);
+	if (external) {
+		if (external_arena()) {
+			pr_err("Invalid DSA shared arena lease\n");
+			return -1;
+		}
+	} else {
+		if (getenv("CRIU_DSA_REQUIRE_ARENA") && strcmp(getenv("CRIU_DSA_REQUIRE_ARENA"), "0"))
+			return -1;
+		dc.fd = memfd_create("dsa-copy", MFD_CLOEXEC | MFD_HUGETLB | MFD_HUGE_1GB);
+		if (dc.fd < 0 || ftruncate(dc.fd, DC_ARENA_BYTES))
+			return -1;
+	}
+	dc.arena = dc_map(DC_ARENA_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, dc.fd);
+	if (!dc.arena || (unsigned long)dc.arena % 4096)
+		return -1;
+	maps = fopen("/proc/self/numa_maps", "re");
+	if (maps) {
+		while (getline(&line, &len, maps) > 0)
+			if (strtoul(line, NULL, 16) == (unsigned long)dc.arena) {
+				pr_info("DSA_COPY_NUMA %s", line);
+				break;
+			}
+		free(line);
+		fclose(maps);
+	}
+	pr_info("DSA_COPY_ARENA mode=%s bytes=%llu page=1073741824 populate=1 begin=%u limit=%llu\n",
+		external ? "daemon_memfd" : "local_memfd", DC_ARENA_BYTES, DC_DATA_OFFSET,
+		(unsigned long long)dc.limit);
+	return 0;
+}
+#endif
+
+/* Only the immediately preceding, successfully published generation is a
+ * valid basis for soft-dirty bits. /run is deliberately volatile: loss of
+ * this hint forces a full dump without invalidating any restore images. */
+static int identity(int dir, struct dc_identity *id)
+{
+	struct stat st;
+	char path[64];
+
+	snprintf(path, sizeof(path), "/proc/%d", dc.pid);
+	if (stat(path, &st))
+		return -1;
+	id->proc = st.st_ino;
+	if (fstatat(dir, "inventory.img", &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode))
+		return -1;
+	id->device = st.st_dev;
+	id->inode = st.st_ino;
+	return 0;
+}
+
+static bool image_name(const char *name)
+{
+	size_t n = strlen(name);
+
+	return n > 4 && !strcmp(name + n - 4, ".img");
+}
+
+static DIR *read_image_dir(int fd)
+{
+	int copy = openat(fd, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+	DIR *stream;
+
+	if (copy < 0)
+		return NULL;
+	stream = fdopendir(copy);
+	if (!stream)
+		close(copy);
+	return stream;
+}
+
+static int check_image_dir(int fd)
+{
+	DIR *dir = read_image_dir(fd);
+	struct dirent *entry;
+	int ret = -1;
+
+	if (!dir)
+		return -1;
+	errno = 0;
+	while ((entry = readdir(dir))) {
+		if (image_name(entry->d_name) || !strcmp(entry->d_name, DC_PENDING)) {
+			pr_err("DSA-Copy needs a fresh image directory, found %s\n", entry->d_name);
+			errno = EEXIST;
+			goto out;
+		}
+	}
+	if (!errno)
+		ret = 0;
+out:
+	closedir(dir);
+	return ret;
+}
+
+static int begin_generation(void)
+{
+	struct dc_identity saved, current;
+	int dir = get_service_fd(IMG_FD_OFF), parent = -1;
+	struct stat st;
+	char path[96];
+
+	if (check_image_dir(dir))
+		return -1;
+	snprintf(path, sizeof(path), "/run/criu-dsa-copy.%d", dc.pid);
+	dc.state = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+	if (dc.state < 0 || fstat(dc.state, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+	    st.st_nlink != 1 || flock(dc.state, LOCK_EX | LOCK_NB))
+		return -1;
+
+	if (opts.img_parent) {
+		char link[PATH_MAX];
+		ssize_t n = readlinkat(dir, CR_PARENT_LINK, link, sizeof(link));
+
+		if (n < 0 || n >= sizeof(link) || (size_t)n != strlen(opts.img_parent) ||
+		    memcmp(link, opts.img_parent, n)) {
+			pr_err("Unexpected DSA-Copy parent link\n");
+			return -1;
+		}
+		parent = openat(dir, CR_PARENT_LINK, O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+		dc.incremental = parent >= 0 && !identity(parent, &current) &&
+				 pread(dc.state, &saved, sizeof(saved), 0) == sizeof(saved) &&
+				 !memcmp(&saved, &current, sizeof(saved));
+		if (parent >= 0)
+			close(parent);
+		if (!dc.incremental) {
+			dc.fallback = true;
+			pr_warn("DSA-Copy: no matching committed generation, forcing full dump\n");
+			opts.img_parent = NULL;
+			if (unlinkat(dir, CR_PARENT_LINK, 0))
+				return -1;
+		}
+	} else if (!fstatat(dir, CR_PARENT_LINK, &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) {
+		return -1;
+	}
+	/* Invalidate before any task can reset soft-dirty. */
+	if (ftruncate(dc.state, 0))
+		return -1;
+	dc.staged = true;
+	return 0;
+}
+
+int dc_begin(pid_t pid)
+{
+	u64 start = dc_now();
+	const char *mode = getenv("CRIU_DSA_COPY"), *batch = getenv("CRIU_DSA_BATCH");
+
+	if (!mode && !batch)
+		return 0;
+	if (!mode)
+		mode = "1";
+	if ((strcmp(mode, "0") && strcmp(mode, "1")) || (batch && strcmp(batch, "0") && strcmp(batch, "1"))) {
+		pr_err("CRIU_DSA_COPY and CRIU_DSA_BATCH must be 0 or 1\n");
+		return -1;
+	}
+	dc_enabled = true;
+	dc_copying = *mode == '1';
+	dc = (typeof(dc)){ .start = start,
+			   .last = start,
+			   .pid = pid,
+			   .host = getpid(),
+			   .fd = -1,
+			   .lease = -1,
+			   .owner = -1,
+			   .state = -1 };
+	dc.cfg.batch = batch && *batch == '1';
+	if (!start || opts.final_state != TASK_ALIVE || !opts.track_mem || opts.stream || opts.compress_mode ||
+	    opts.auto_dedup || opts.use_page_server || opts.lazy_pages ||
+	    (dc_copying && opts.image_io_mode != IMAGE_IO_DIRECT) || (!dc_copying && dc.cfg.batch)) {
+		pr_err("DSA-Copy needs local uncompressed dump -R --track-mem, direct I/O for DSA and no dedup\n");
+		return -1;
+	}
+	if (dc_copying) {
+#if defined(__x86_64__) && !defined(__ILP32__)
+		if (discover(&dc.cfg))
+			return -1;
+		if (prepare_arena()) {
+			pr_perror("DSA-Copy arena setup failed");
+			return -1;
+		}
+#else
+		pr_err("DSA-Copy requires x86-64\n");
+		return -1;
+#endif
+	}
+	if (begin_generation()) {
+		pr_perror("Cannot start DSA-Copy generation");
+		return -1;
+	}
+	return 0;
+}
+
+int dc_new_image(int type, unsigned long id, struct dc_image **out)
+{
+	struct dc_image *im;
+
+	if (getpid() != dc.host) {
+		pr_err("Cannot stage DSA-Copy from a dump helper process\n");
+		return -1;
+	}
+	im = calloc(1, sizeof(*im));
+	if (!im)
+		return -1;
+	im->origin = dc.phase;
+	im->type = type;
+	im->id = id;
+	im->offset = dc.next;
+	im->first = dc.ntasks;
+	if (dc.tail)
+		dc.tail->next = im;
+	else
+		dc.head = im;
+	dc.tail = *out = im;
+	return 0;
+}
+
+int dc_append(struct dc_image *im, u64 address, u64 source, u32 flags)
+{
+	struct dc_task *tasks = dc.arena + DC_TASK_OFFSET;
+	struct dc_range *last = im->nr ? &im->ranges[im->nr - 1] : NULL;
+	bool merge = last && last->flags == flags && last->address + last->length == address &&
+		     (u64)last->length + PAGE_SIZE <= UINT32_MAX;
+
+	if (flags & PE_PRESENT) {
+		if (dc.next + PAGE_SIZE > dc.limit || dc.next + PAGE_SIZE > UINT32_MAX) {
+			pr_err("DSA-Copy page area full at %llu bytes\n", (unsigned long long)dc.next);
+			return -1;
+		}
+		if (merge && tasks[dc.ntasks - 1].src_addr + tasks[dc.ntasks - 1].copy_len != source)
+			merge = false;
+		if (!merge) {
+			if (((u64)dc.ntasks + 1) * sizeof(*tasks) > DC_TASK_BYTES) {
+				pr_err("DSA-Copy task area full\n");
+				return -1;
+			}
+			tasks[dc.ntasks++] = (struct dc_task){ .src_addr = source };
+		}
+		tasks[dc.ntasks - 1].copy_len += PAGE_SIZE;
+		im->length += PAGE_SIZE;
+		dc.next += PAGE_SIZE;
+	} else {
+		dc.parent_bytes += PAGE_SIZE;
+	}
+	if (merge) {
+		last->length += PAGE_SIZE;
+		return 0;
+	}
+	if (im->nr == im->capacity) {
+		u64 cap = im->capacity ? 2ULL * im->capacity : 128;
+		void *ptr;
+
+		if (cap > UINT32_MAX || cap > SIZE_MAX / sizeof(*last))
+			return -1;
+		ptr = realloc(im->ranges, cap * sizeof(*last));
+		if (!ptr)
+			return -1;
+		im->capacity = cap;
+		im->ranges = ptr;
+	}
+	im->ranges[im->nr++] = (struct dc_range){ address, PAGE_SIZE, flags };
+	return 0;
+}
+
+int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc)
+{
+	struct dc_header *hdr = dc.arena;
+	struct dc_result *r = &rpc->result;
+	enum dc_phase previous = ctl ? dc.phase : im->origin;
+	u64 begin, elapsed, inner;
+	int ret = -1;
+
+	*hdr = (struct dc_header){ .magic = 0x4453414dU,
+				   .version = 4,
+				   .desc_bytes = dc.ntasks * sizeof(struct dc_task),
+				   .desc_count = dc.ntasks,
+				   .data_off = DC_DATA_OFFSET,
+				   .data_bytes = dc.next - DC_DATA_OFFSET };
+	*rpc = (struct dc_rpc){ .cfg = dc.cfg,
+				.cursor = dc.cursor,
+				.first = im->first,
+				.prefault = !ctl || !dc.incremental,
+				.count = dc.ntasks - im->first,
+				.offset = im->offset,
+				.length = im->length };
+	dc_switch(ctl ? DC_RPC : DC_FROZEN_OTHER);
+	begin = dc.last;
+	if (ctl) {
+		if (!compel_rpc_call(PARASITE_CMD_DSA_COPY, ctl) && !compel_util_send_fd(ctl, dc.fd))
+			ret = compel_rpc_sync(PARASITE_CMD_DSA_COPY, ctl);
+	} else {
+#if defined(__x86_64__) && !defined(__ILP32__)
+		/* shmem is already mapped by the CRIU host. */
+		ret = dc_execute(rpc, dc.arena);
+#endif
+	}
+	dc_switch(previous);
+	elapsed = dc.last - begin;
+	inner = r->build_ns + r->submit_ns + r->wait_ns;
+	if (ret || r->status || r->completed != dc.ntasks - im->first || r->bytes != im->length ||
+	    rpc->cursor >= dc.cfg.nr_wq || r->build_ns > elapsed || r->submit_ns > elapsed || r->wait_ns > elapsed ||
+	    inner > elapsed) {
+		pr_err("DSA-Copy failed id=%lu status=%u completed=%u bytes=%llu expected=%u\n", im->id, r->status,
+		       r->completed, (unsigned long long)r->bytes, im->length);
+		return -1;
+	}
+	dc.ns[ctl ? DC_RPC : DC_FROZEN_OTHER] -= inner;
+	dc.ns[DC_BUILD] += r->build_ns;
+	dc.ns[DC_SUBMIT] += r->submit_ns;
+	dc.ns[DC_WAIT] += r->wait_ns;
+	dc.cursor = rpc->cursor;
+	dc.result.copies += r->copies;
+	dc.result.batches += r->batches;
+	dc.result.submissions += r->submissions;
+	dc.result.retries += r->retries;
+	dc.result.bytes += r->bytes;
+	return 0;
+}
+
+/* Hold the original file descriptions across bclose. Reopening the files
+ * after writeback can lose an asynchronous I/O error. */
+struct dc_file {
+	struct dc_file *next;
+	ino_t ino;
+	int fd;
+	bool pages;
+};
+static struct dc_file *files;
+
+int dc_track_fd(int type, int fd)
+{
+	struct dc_file *file;
+	struct stat st;
+
+	if (getpid() != dc.host || (type == CR_FD_PAGES && dc_copying))
+		return 0;
+	if (fstat(fd, &st))
+		return -1;
+	file = malloc(sizeof(*file));
+	if (!file)
+		return -1;
+	file->fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+	if (file->fd < 0) {
+		free(file);
+		return -1;
+	}
+	if (type == CR_FD_STATS)
+		dc.stats = true;
+	file->ino = st.st_ino;
+	file->pages = type == CR_FD_PAGES;
+	file->next = files;
+	files = file;
+	return 0;
+}
+
+/* Some CRIU namespace helpers create metadata in another process. Those
+ * descriptors cannot be retained in the main process. Include their images
+ * in the same post-thaw durability barrier. */
+static int sync_helper_images(int fd)
+{
+	DIR *dir = read_image_dir(fd);
+	struct dirent *entry;
+	int ret = -1;
+
+	if (!dir)
+		return -1;
+	for (;;) {
+		struct dc_file *file;
+		int img, err;
+
+		errno = 0;
+		entry = readdir(dir);
+		if (!entry) {
+			ret = errno ? -1 : 0;
+			break;
+		}
+		if (!image_name(entry->d_name) || !strncmp(entry->d_name, "pages-", 6))
+			continue;
+		for (file = files; file; file = file->next)
+			if (file->ino == entry->d_ino)
+				break;
+		if (file)
+			continue;
+		img = openat(fd, entry->d_name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+		if (img < 0)
+			break;
+		dc_switch(DC_METADATA);
+		err = fsync(img);
+		dc_switch(DC_FINISH);
+		if (close(img) || err)
+			break;
+	}
+	closedir(dir);
+	return ret;
+}
+
+static int sync_files(void)
+{
+	while (files) {
+		struct dc_file *f = files;
+		int ret;
+
+		files = f->next;
+		if (f->pages) {
+			struct stat st;
+
+			if (fstat(f->fd, &st)) {
+				close(f->fd);
+				free(f);
+				return -1;
+			}
+			dc.written += st.st_size;
+		}
+		dc_switch(f->pages ? DC_PAGES : DC_METADATA);
+		ret = fsync(f->fd);
+		dc_switch(DC_FINISH);
+		if (close(f->fd))
+			ret = -1;
+		free(f);
+		if (ret)
+			return -1;
+	}
+	return 0;
+}
+
+static int write_direct(int fd, void *buf, u64 length)
+{
+#ifdef STATX_DIOALIGN
+	struct cr_statx st = {};
+	off_t off = lseek(fd, 0, SEEK_CUR);
+	int flags = fcntl(fd, F_GETFL);
+
+	if (flags < 0 || !(flags & O_DIRECT) || off != 0 ||
+	    syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &st) || !(st.stx_mask & STATX_DIOALIGN) ||
+	    !st.stx_dio_mem_align || !st.stx_dio_offset_align) {
+		pr_err("DSA-Copy requires O_DIRECT and STATX_DIOALIGN support\n");
+		return -1;
+	}
+	pr_info("DSA_COPY_DIRECT bytes=%llu mem_align=%u offset_align=%u\n", (unsigned long long)length,
+		st.stx_dio_mem_align, st.stx_dio_offset_align);
+	dc_switch(DC_PAGES);
+	while (length) {
+		size_t chunk = length > (4U << 20) ? (4U << 20) : length;
+		ssize_t written;
+
+		if ((unsigned long)buf % st.stx_dio_mem_align || off % st.stx_dio_offset_align ||
+		    chunk % st.stx_dio_offset_align) {
+			pr_err("DSA-Copy unaligned direct write at %lld size=%zu\n", (long long)off, chunk);
+			return -1;
+		}
+		written = write(fd, buf, chunk);
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written <= 0)
+			return -1;
+		length -= written;
+		off += written;
+		buf += written;
+	}
+	if (fsync(fd)) {
+		pr_perror("DSA-Copy pages fsync failed");
+		return -1;
+	}
+	dc_switch(DC_FINISH);
+	dc.written += off;
+	return 0;
+#else
+	pr_err("DSA-Copy requires STATX_DIOALIGN\n");
+	return -1;
+#endif
+}
+
+static int write_image(struct dc_image *im)
+{
+	struct page_xfer xfer = {};
+	int ret = -1;
+	u32 i;
+	u64 bytes = 0;
+
+	dc_switch(DC_METADATA);
+	if (open_page_xfer(&xfer, im->type, im->id))
+		return -1;
+	for (i = 0; i < im->nr; i++) {
+		struct dc_range *range = &im->ranges[i];
+		struct iovec iov = { (void *)(unsigned long)range->address, range->length };
+
+		if ((range->flags & PE_PARENT) && !xfer.parent)
+			goto out;
+		if (xfer.write_pagemap(&xfer, &iov, range->flags))
+			goto out;
+		if (range->flags & PE_PRESENT)
+			bytes += range->length;
+	}
+	if (bfd_buffered(&xfer.pmi->_x) && bflush(&xfer.pmi->_x))
+		goto out;
+	dc_switch(DC_FINISH);
+	if (bytes != im->length || !xfer.pi_use_direct) {
+		pr_err("DSA-Copy length mismatch or missing O_DIRECT\n");
+		goto out;
+	}
+	ret = write_direct(img_raw_fd(xfer.pi), dc.arena + im->offset, bytes);
+out:
+	dc_switch(DC_FINISH);
+	xfer.close(&xfer);
+	return ret;
+}
+
+int dc_publish(void)
+{
+	struct dc_identity current;
+	struct dc_image *im;
+	int dir = get_service_fd(IMG_FD_OFF), parent;
+	int ret;
+
+	if (!dc.thaw || dc.thaw < dc.frozen || !dc.frozen || dc.invalid ||
+	    (dc_copying && dc.next - DC_DATA_OFFSET != dc.result.bytes))
+		goto fail;
+	for (im = dc.head; im; im = im->next)
+		if (write_image(im))
+			goto fail;
+	/* Include stats-dump in the same barrier, even when -W differs from -D. */
+	dc_switch(DC_METADATA);
+	write_stats(DUMP_STATS);
+	dc_switch(DC_FINISH);
+	if (!dc.stats || dc.written != dc.result.bytes || bfd_flush_images() || sync_helper_images(dir) || sync_files())
+		goto fail;
+	/* Commit the inventory last. Sync both the contents and the name of
+	 * the generation directory before reporting publication. */
+	parent = open(".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+	if (parent < 0)
+		goto fail;
+	ret = fsync(parent);
+	if (close(parent) || ret || fsync(dir) || renameat(dir, DC_PENDING, dir, "inventory.img") || fsync(dir))
+		goto fail;
+	parent = openat(dir, "..", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+	if (parent < 0)
+		goto fail;
+	ret = fsync(parent);
+	if (close(parent) || ret || identity(dir, &current) ||
+	    pwrite(dc.state, &current, sizeof(current), 0) != sizeof(current))
+		goto fail;
+	dc.published = dc_now();
+	return 0;
+fail:
+	pr_err("DSA-Copy publication failed, generation invalidated\n");
+	return -1;
+}
+
+void dc_abort(void)
+{
+	int dir = get_service_fd(IMG_FD_OFF);
+
+	if (dc.staged) {
+		if (ftruncate(dc.state, 0))
+			pr_perror("Cannot invalidate DSA-Copy generation");
+		if (unlinkat(dir, DC_PENDING, 0) && errno != ENOENT)
+			pr_perror("Cannot remove staged inventory");
+		if (unlinkat(dir, "inventory.img", 0) && errno != ENOENT)
+			pr_perror("Cannot retract inventory");
+		if (fsync(dir))
+			pr_perror("Cannot sync failed generation");
+	}
+}
+
+static void report(void)
+{
+	unsigned long long n[DC_NR_PHASES], sum = 0, freeze = dc.thaw - dc.frozen, total = dc.last - dc.start;
+	unsigned int i;
+
+	for (i = 0; i < DC_NR_PHASES; i++) {
+		n[i] = dc.ns[i];
+		if (i >= DC_CONTEXT && i <= DC_FROZEN_OTHER)
+			sum += n[i];
+	}
+	if (!dc_copying) {
+		/* The native control writes pages during freeze. Do not label
+		 * its fsync-only interval as the DSA post-thaw page stage. */
+		pr_msg("DSA_NATIVE_NS incremental=%d fallback=%d bytes=%llu freeze=%llu total=%llu "
+		       "native_frozen_us=%llu thaw_to_publish=%llu\n",
+		       dc.incremental, dc.fallback, (unsigned long long)dc.written, freeze, total,
+		       (unsigned long long)dc.native_us, (unsigned long long)(dc.published - dc.thaw));
+		return;
+	}
+	pr_msg("DSA_COPY_RESULT mode=copy batch=%u incremental=%d fallback=%d wqs=%u window=%u move_max=%u batch_max=%u "
+	       "tasks=%u copy_wd=%llu batch_wd=%llu submissions=%llu retries=%llu bytes=%llu parent_bytes=%llu\n",
+	       dc.cfg.batch, dc.incremental, dc.fallback, dc.cfg.nr_wq, DC_WINDOW, dc.cfg.move_max, dc.cfg.batch_max,
+	       dc.ntasks, (unsigned long long)dc.result.copies, (unsigned long long)dc.result.batches,
+	       (unsigned long long)dc.result.submissions, (unsigned long long)dc.result.retries,
+	       (unsigned long long)dc.written, (unsigned long long)dc.parent_bytes);
+	pr_msg("DSA_COPY_NS A=%llu B=%llu C=%llu D=%llu E=%llu F=%llu G=%llu H=%llu I=%llu "
+	       "J=%llu K=%llu L=%llu M=%llu freeze=%llu total=%llu thaw_to_publish=%llu "
+	       "native_frozen_us=%llu freeze_delta=%lld total_delta=%lld\n",
+	       n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9], n[10], n[11], n[12], freeze, total,
+	       (unsigned long long)(dc.published - dc.thaw), (unsigned long long)dc.native_us,
+	       (long long)freeze - (long long)sum,
+	       (long long)total - (long long)(n[0] + freeze + n[10] + n[11] + n[12]));
+}
+
+int dc_finish(int ret)
+{
+	if (!dc_enabled)
+		return ret;
+	while (dc.head) {
+		struct dc_image *im = dc.head;
+
+		dc.head = im->next;
+		free(im->ranges);
+		free(im);
+	}
+	while (files) {
+		struct dc_file *f = files;
+
+		files = f->next;
+		close(f->fd);
+		free(f);
+	}
+	if (dc.arena)
+		munmap(dc.arena, DC_ARENA_BYTES);
+	if (dc.fd >= 0)
+		close(dc.fd);
+	if (dc.owner >= 0)
+		close(dc.owner);
+	if (dc.lease >= 0)
+		close(dc.lease);
+	if (dc.state >= 0)
+		close(dc.state);
+	dc_switch(DC_FINISH);
+	if (!ret)
+		report();
+	dc_enabled = dc_copying = false;
+	return ret;
+}

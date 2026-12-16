@@ -125,7 +125,6 @@ int bfdopenw(struct bfd *f)
 	return bfdopen(f, true);
 }
 
-static int bflush(struct bfd *bfd);
 static bool flush_failed = false;
 
 int bfd_flush_images(void)
@@ -289,7 +288,7 @@ refill:
 	goto again;
 }
 
-static int bflush(struct bfd *bfd)
+int bflush(struct bfd *bfd)
 {
 	struct xbuf *b = &bfd->b;
 	int ret;
