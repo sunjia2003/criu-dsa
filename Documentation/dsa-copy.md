@@ -27,21 +27,29 @@ CPU 路径的冻结时间等于 B 至 J 之和再加 cpu_ns，F 已扣除 CPU �
 
 三组都使用原生的 `--image-io-mode` 参数。默认 `writeback` 经 Linux 页缓存写出，显式指定 `direct` 时要求页镜像开启 O_DIRECT。两种模式都在解冻后同步页面文件、元数据和目录。原生管道在冻结期间写页，CPU 与 DSA 先捕获到共享缓冲区，解冻后才写页。
 
+三组对照时，原生管道（`CRIU_DSA_COPY=0`）用 `writeback`。CPU Copy 和 DSA Copy 共用同一个写出函数，用 `direct` 从共享缓冲区写页，避免再把整批页面复制到文件的页缓存。写入仍会分块，最终仍需 `fsync`。下面以 DSA Copy 为例。
+
 从源码根目录执行。PID 是已运行的目标进程。OUT 指向持久文件系统中已创建的实验目录。每轮使用新的镜像目录。下面的两轮分别在应用初始状态和发生变化后执行。
 
 ~~~bash
 make -j6 criu
 export CRIU_DSA_COPY=1 CRIU_DSA_BATCH=0
 mkdir "$OUT/1" "$OUT/2"
-./criu/criu dump -t "$PID" -R --track-mem --image-io-mode writeback \
+./criu/criu dump -t "$PID" -R --track-mem --image-io-mode direct \
     -D "$OUT/1" -v2 -o dump.log > "$OUT/cp1.log"
 # 让应用处理下一段输入，确认上一轮成功后再发起下一轮。
-./criu/criu dump -t "$PID" -R --track-mem --image-io-mode writeback \
+./criu/criu dump -t "$PID" -R --track-mem --image-io-mode direct \
     -D "$OUT/2" --prev-images-dir ../1 -v2 -o dump.log > "$OUT/cp2.log"
 python3 test/others/dsa-copy/summary.py "$OUT/cp1.log" "$OUT/cp2.log"
 ~~~
 
 保留应用本身需要的 CRIU 参数。两组采用相同的 NUMA 绑定、内存策略和输入。恢复时保留整条父链，使用原生 criu restore。比较不同组时应分别启动应用，各自从首次全量开始。
+
+## 增量检查点如何引用父代
+
+三组在写出增量镜像时只用直接父代的 pagemap 核对地址范围。比如 CP3 引用 CP2 的一页，即使 CP2 的该条目又引用 CP1，CP2 的条目也足以证明该地址有记录。保存 CP3 时无需再解析 CP1 的 pagemap，也无需探读父代的页面数据。原生组在冻结内检查，两个 Copy 组在解冻后检查。
+
+已发布的整条父链必须保留。保存 CP3 时不会核验 CP1 是否仍然完好。恢复时仍沿 CP3、CP2、CP1 逐代查找实际数据。未启用这三种对照模式的普通 CRIU 以及自动去重路径保留原有逻辑。
 
 ## 执行顺序
 

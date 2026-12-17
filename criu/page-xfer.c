@@ -900,12 +900,17 @@ static int open_page_local_xfer(struct page_xfer *xfer, int fd_type, unsigned lo
 			goto err_pi;
 		}
 
+		/* A parent entry can itself be a hole. Only restore and dedup need its backing pages. */
+		if (dc_enabled && !opts.auto_dedup)
+			pr_flags |= PR_PARENT_COVERAGE;
 		ret = open_page_read_at(pfd, img_id, xfer->parent, pr_flags);
 		if (ret <= 0) {
 			pr_perror("No parent image found, though parent directory is set");
 			xfree(xfer->parent);
 			xfer->parent = NULL;
 			close(pfd);
+			if (ret < 0 && (pr_flags & PR_PARENT_COVERAGE))
+				goto err_pi;
 			goto out;
 		}
 		close(pfd);

@@ -200,6 +200,7 @@ struct page_read {
 #define PR_MOD	     0x4 /* Will need to modify */
 #define PR_REMOTE    0x8
 #define PR_FORCE_LOCAL 0x10 /* Read the images from disk, not from the streamer */
+#define PR_PARENT_COVERAGE 0x20 /* Dump only: check ranges in the immediate parent */
 
 /*
  * -1 -- error

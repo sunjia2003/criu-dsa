@@ -2614,7 +2614,7 @@ int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int p
 		return 0;
 	}
 
-	if (try_open_parent(dfd, img_id, pr, pr_flags)) {
+	if (!(pr_flags & PR_PARENT_COVERAGE) && try_open_parent(dfd, img_id, pr, pr_flags)) {
 		close_image(pr->pmi);
 		return -1;
 	}
@@ -2631,7 +2631,8 @@ int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int p
 		return -1;
 	}
 
-	{
+	/* A dump-time range check never reads page data, even for direct output. */
+	if (!(pr_flags & PR_PARENT_COVERAGE)) {
 		int pfd = img_raw_fd(pr->pi);
 
 		/*
