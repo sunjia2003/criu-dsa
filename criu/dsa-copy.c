@@ -467,8 +467,8 @@ int dc_begin(pid_t pid)
 	}
 	if (!start || opts.final_state != TASK_ALIVE || !opts.track_mem || opts.stream || opts.compress_mode ||
 	    opts.auto_dedup || opts.use_page_server || opts.lazy_pages ||
-	    (dc_copying && opts.image_io_mode != IMAGE_IO_DIRECT) || (!dc_copying && dc.cfg.batch)) {
-		pr_err("DSA-Copy needs local uncompressed dump -R --track-mem, direct I/O for DSA and no dedup\n");
+	    (!dc_copying && dc.cfg.batch)) {
+		pr_err("DSA-Copy needs local uncompressed dump -R --track-mem, no dedup and no Batch for native\n");
 		return -1;
 	}
 	if (dc_copying) {
@@ -732,28 +732,33 @@ static int sync_files(void)
 	return 0;
 }
 
-static int write_direct(int fd, void *buf, u64 length)
+static int write_page_data(int fd, void *buf, u64 length)
 {
-#ifdef STATX_DIOALIGN
 	struct cr_statx st = {};
+	bool direct = opts.image_io_mode == IMAGE_IO_DIRECT;
 	off_t off = lseek(fd, 0, SEEK_CUR);
 	int flags = fcntl(fd, F_GETFL);
 
-	if (flags < 0 || !(flags & O_DIRECT) || off != 0 ||
-	    syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &st) || !(st.stx_mask & STATX_DIOALIGN) ||
-	    !st.stx_dio_mem_align || !st.stx_dio_offset_align) {
-		pr_err("DSA-Copy requires O_DIRECT and STATX_DIOALIGN support\n");
+	if (flags < 0 || !!(flags & O_DIRECT) != direct || off != 0) {
+		pr_err("DSA-Copy unexpected pages image I/O mode or offset\n");
 		return -1;
 	}
-	pr_info("DSA_COPY_DIRECT bytes=%llu mem_align=%u offset_align=%u\n", (unsigned long long)length,
-		st.stx_dio_mem_align, st.stx_dio_offset_align);
+	if (direct) {
+		if (syscall(SYS_statx, fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &st) ||
+		    !(st.stx_mask & STATX_DIOALIGN) || !st.stx_dio_mem_align || !st.stx_dio_offset_align) {
+			pr_err("DSA-Copy direct I/O requires STATX_DIOALIGN support\n");
+			return -1;
+		}
+		pr_info("DSA_COPY_DIRECT bytes=%llu mem_align=%u offset_align=%u\n", (unsigned long long)length,
+			st.stx_dio_mem_align, st.stx_dio_offset_align);
+	}
 	dc_switch(DC_PAGES);
 	while (length) {
 		size_t chunk = length > (4U << 20) ? (4U << 20) : length;
 		ssize_t written;
 
-		if ((unsigned long)buf % st.stx_dio_mem_align || off % st.stx_dio_offset_align ||
-		    chunk % st.stx_dio_offset_align) {
+		if (direct && ((unsigned long)buf % st.stx_dio_mem_align || off % st.stx_dio_offset_align ||
+			       chunk % st.stx_dio_offset_align)) {
 			pr_err("DSA-Copy unaligned direct write at %lld size=%zu\n", (long long)off, chunk);
 			return -1;
 		}
@@ -773,10 +778,6 @@ static int write_direct(int fd, void *buf, u64 length)
 	dc_switch(DC_FINISH);
 	dc.written += off;
 	return 0;
-#else
-	pr_err("DSA-Copy requires STATX_DIOALIGN\n");
-	return -1;
-#endif
 }
 
 static int write_image(struct dc_image *im)
@@ -803,11 +804,11 @@ static int write_image(struct dc_image *im)
 	if (bfd_buffered(&xfer.pmi->_x) && bflush(&xfer.pmi->_x))
 		goto out;
 	dc_switch(DC_FINISH);
-	if (bytes != im->length || !xfer.pi_use_direct) {
-		pr_err("DSA-Copy length mismatch or missing O_DIRECT\n");
+	if (bytes != im->length) {
+		pr_err("DSA-Copy pages length mismatch\n");
 		goto out;
 	}
-	ret = write_direct(img_raw_fd(xfer.pi), dc.arena + im->offset, bytes);
+	ret = write_page_data(img_raw_fd(xfer.pi), dc.arena + im->offset, bytes);
 out:
 	dc_switch(DC_FINISH);
 	xfer.close(&xfer);

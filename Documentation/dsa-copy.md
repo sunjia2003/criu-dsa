@@ -5,7 +5,7 @@
 ## CPU 复制到同一共享缓冲区
 
 本机对照设置 CRIU_DSA_COPY=cpu，CRIU_DSA_BATCH 留空或为 0。
-使用下文相同的 Direct I/O 命令、4 GiB HugeTLB 缓冲区、脏页规则、目标缓冲区预分配及同步发布流程。
+使用下文相同的镜像写入模式、4 GiB HugeTLB 缓冲区、脏页规则、目标缓冲区预分配及同步发布流程。
 每个地址空间扫描完毕后，Parasite 在一次同步 RPC 内按逻辑任务顺序用单线程 REP MOVSB 复制页面。
 已由主机映射的共享内存走相同复制函数。整个过程跳过 WQ 发现、设备映射和硬件提交。
 CPU 与 Batch=1 互斥。CRIU_DSA_COPY=0 仍走原生管道。
@@ -21,21 +21,23 @@ CPU 路径的冻结时间等于 B 至 J 之和再加 cpu_ns，F 已扣除 CPU �
 | CRIU_DSA_COPY | CRIU_DSA_BATCH | 行为 |
 |---|---|---|
 | 0 | 不设置 | 原生搬运和冻结顺序，增加相同的同步及发布步骤 |
-| cpu | 0 或不设置 | 用 CPU 将整页复制到共享缓冲区，解冻后直接写页 |
+| cpu | 0 或不设置 | 用 CPU 将整页复制到共享缓冲区，解冻后写页 |
 | 1 | 0 或不设置 | 逐条提交，整个窗口提交后再等待 |
 | 1 | 1 | 批量提交，整个窗口提交后再等待。仅余一条时直接提交 |
+
+三组都使用原生的 `--image-io-mode` 参数。默认 `writeback` 经 Linux 页缓存写出，显式指定 `direct` 时要求页镜像开启 O_DIRECT。两种模式都在解冻后同步页面文件、元数据和目录。原生管道在冻结期间写页，CPU 与 DSA 先捕获到共享缓冲区，解冻后才写页。
 
 从源码根目录执行。PID 是已运行的目标进程。OUT 指向持久文件系统中已创建的实验目录。每轮使用新的镜像目录。下面的两轮分别在应用初始状态和发生变化后执行。
 
 ~~~bash
 make -j6 criu
-export CRIU_DSA_COPY=1 CRIU_DSA_BATCH=1
+export CRIU_DSA_COPY=1 CRIU_DSA_BATCH=0
 mkdir "$OUT/1" "$OUT/2"
-./criu/criu dump -t "$PID" -R --track-mem --image-io-mode direct \
-    -D "$OUT/1" -v4 -o dump.log > "$OUT/cp1.log"
+./criu/criu dump -t "$PID" -R --track-mem --image-io-mode writeback \
+    -D "$OUT/1" -v2 -o dump.log > "$OUT/cp1.log"
 # 让应用处理下一段输入，确认上一轮成功后再发起下一轮。
-./criu/criu dump -t "$PID" -R --track-mem --image-io-mode direct \
-    -D "$OUT/2" --prev-images-dir ../1 -v4 -o dump.log > "$OUT/cp2.log"
+./criu/criu dump -t "$PID" -R --track-mem --image-io-mode writeback \
+    -D "$OUT/2" --prev-images-dir ../1 -v2 -o dump.log > "$OUT/cp2.log"
 python3 test/others/dsa-copy/summary.py "$OUT/cp1.log" "$OUT/cp2.log"
 ~~~
 
@@ -48,7 +50,7 @@ python3 test/others/dsa-copy/summary.py "$OUT/cp1.log" "$OUT/cp2.log"
 3. 为头部及 64 个槽位预留空间，接着是 16 MiB 的任务区，页面区按 4 KiB 对齐。末尾保留 4 KiB、8 MiB 和默认 88 MiB 元数据空间。CRIU_DSA_FG_META_REGION_BYTES 只调整预留量。容量不足直接报错。
 4. 冻结后按原生条件选页，每 512 次扫描决策集中生成区间。PE_PARENT 只占页映射条目。相邻且属性兼容的 PE_PRESENT 页合并成任务。每个地址空间扫描完后只发一次同步 RPC。CRIU 已经映射的共享内存由主机用同一提交器同步处理。独立辅助进程中无法保留的共享内存计划会报错。
 5. 每窗口至多 128 个 Copy WD，单条至多 128 KiB，每批至多 32 条，传输和批量上限取所有可用 WQ 的共同限制。构建完本窗口再提交。仅当提交成功时推进轮询游标，跨窗口、跨地址空间延续。忙时在原队列重试，按窗口检查超时。逐条核对完成状态、批内完成数和总长度。
-6. 全部捕获及必要进程状态采集完成后解冻。主线程按页映射顺序从缓冲区直接写 pages 文件，检查 O_DIRECT、STATX_DIOALIGN、短写和 fsync。页映射、其余镜像、stats-dump 与目录也同步。最后以原子更名发布 inventory.img，完成目录同步后才登记成功。使用本地支持同步语义的存储。禁用压缩、流式输出、去重、懒迁移和 page server。
+6. 全部捕获及必要进程状态采集完成后解冻。主线程按页映射顺序从缓冲区写 pages 文件，核对实际 I/O 模式，处理短写并执行 fsync。仅 direct 模式查询 STATX_DIOALIGN 并检查每次写入的对齐。页映射、其余镜像、stats-dump 与目录也同步。最后以原子更名发布 inventory.img，完成目录同步后才登记成功。使用本地支持同步语义的存储。禁用压缩、流式输出、去重、懒迁移和 page server。
 7. /run/criu-dsa-copy.PID 用于互斥并记录上一次成功发布的进程和镜像标识。开始新一轮时使旧标识失效。失败时撤销本轮 inventory，不能用它作父镜像。若请求的父镜像与有效标识不符，本轮删除新目录中的父链接并强制全量，输出 fallback=1。避免其他工具同时重置目标的软脏位。恢复不依赖该运行时文件。
 
 ## 缺页处理
