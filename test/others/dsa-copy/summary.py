@@ -31,7 +31,10 @@ def check(row):
         raise ValueError("overlap or gap outside freeze")
     if row["parent_bytes"] % 4096 or (not row["incremental"] and row["parent_bytes"]):
         raise ValueError("invalid parent reference")
+    recovered = row.get("fault_resubmits", 0)
     if row["mode"] == "cpu":
+        if recovered:
+            raise ValueError("unexpected CPU fault resubmission")
         if any(row[k] for k in ("batch", "wqs", "window", "move_max", "batch_max", "copy_wd",
                                 "batch_wd", "submissions", "retries", "G", "H", "I")):
             raise ValueError("CPU capture reported DSA activity")
@@ -41,7 +44,8 @@ def check(row):
     if row["mode"] != "copy":
         raise ValueError("unknown capture mode")
     copies, groups, submits = (row[k] for k in ("copy_wd", "batch_wd", "submissions"))
-    if not row["tasks"] <= copies or not copies * 4096 <= row["bytes"] <= copies * row["move_max"]:
+    original = copies - recovered
+    if recovered < 0 or not row["tasks"] <= original or not original * 4096 <= row["bytes"] <= original * row["move_max"]:
         raise ValueError("inconsistent copy lengths")
     if row["batch"] == 0:
         if groups or submits != copies:
@@ -93,6 +97,7 @@ def summarize(group):
         result["cpu_copy_ms"] = mean(r["cpu_ns"] for r in group) / 1e6
         result["rpc_with_cpu_ms"] = mean(r["F"] + r["cpu_ns"] for r in group) / 1e6
     if first["mode"] == "copy":
+        result["fault_resubmits"] = mean(r.get("fault_resubmits", 0) for r in group)
         for k in ("batch", "window", "move_max", "batch_max", "wqs"):
             result[k] = first[k]
         ns.extend(STAGES)

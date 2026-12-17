@@ -29,7 +29,7 @@ struct dc_config {
 
 struct dc_result {
 	u64 build_ns, submit_ns, wait_ns, cpu_ns;
-	u64 copies, batches, submissions, retries, bytes;
+	u64 copies, batches, submissions, retries, bytes, fault_resubmits;
 	u32 completed, status;
 };
 

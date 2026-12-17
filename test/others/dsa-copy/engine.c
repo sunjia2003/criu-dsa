@@ -15,12 +15,47 @@ typedef uint64_t u64;
 
 static unsigned int accepted, attempts, first_queue, fault;
 static u64 ticks;
+static unsigned char *fault_src, *fault_dst;
+static unsigned int fault_mask, retried;
 static void *queues[] = { (void *)1, (void *)2, (void *)3 };
 
 static u64 dc_now(void)
 {
 	ticks += fault == 3 || fault == 4 ? 6000000000ULL : 1;
 	return ticks;
+}
+
+/* Copy the prefix just as a faulting MEMMOVE would. A successful child
+ * must not be submitted again; a retry must start at the exact suffix. */
+static int page_fault(const struct dsa_hw_desc *wd, struct dsa_completion_record *done)
+{
+	unsigned char *src = (void *)(uintptr_t)wd->src_addr;
+	unsigned char *dst = (void *)(uintptr_t)wd->dst_addr;
+	unsigned int offset = src - fault_src;
+	unsigned int bit = 1U << (offset / 8192);
+	unsigned int partial = fault == 9 ? 0 : 4096;
+
+	assert(dst == fault_dst + offset);
+	if (!(fault_mask & bit))
+		return 0;
+	if ((offset % 8192) && fault != 9) {
+		assert(!(retried & bit) && offset % 8192 == partial && wd->xfer_size == 8192 - partial);
+		retried |= bit;
+		return 0;
+	}
+	assert(wd->xfer_size == 8192);
+	memcpy(dst, src, partial);
+	done->fault_info = fault == 8 ? 6 : 2;
+	done->fault_addr = (uintptr_t)(fault == 8 ? dst : src) + partial;
+	done->bytes_completed = partial;
+	if (fault == 10)
+		done->fault_info |= 1;
+	if (fault == 11)
+		done->fault_addr = (uintptr_t)src + 8192;
+	if (fault == 12)
+		done->bytes_completed = 8192;
+	done->status = DSA_COMP_PAGE_FAULT_NOBOF;
+	return 1;
 }
 
 static void complete(const struct dsa_hw_desc *wd)
@@ -37,14 +72,20 @@ static void complete(const struct dsa_hw_desc *wd)
 		for (i = 0; i < wd->desc_count; i++) {
 			assert(list[i].opcode == DSA_OPCODE_MEMMOVE);
 			complete(&list[i]);
+			if (((struct dsa_completion_record *)(uintptr_t)list[i].completion_addr)->status != DSA_COMP_SUCCESS)
+				done->status = DSA_COMP_BATCH_FAIL;
 		}
 		done->descs_completed = wd->desc_count - (fault == 2);
 	} else {
 		assert(wd->opcode == DSA_OPCODE_MEMMOVE);
+		if (fault >= 7 && page_fault(wd, done))
+			return;
 		assert(wd->xfer_size <= DC_MOVE_MAX && !(wd->xfer_size % 4096));
 		memcpy((void *)(uintptr_t)wd->dst_addr, (void *)(uintptr_t)wd->src_addr, wd->xfer_size);
 	}
-	done->status = fault == 1 && wd->opcode == DSA_OPCODE_MEMMOVE ? 3 : DSA_COMP_SUCCESS;
+	if (!done->status)
+		done->status = fault == 1 && wd->opcode == DSA_OPCODE_MEMMOVE ? DSA_COMP_PAGE_FAULT_NOBOF :
+										DSA_COMP_SUCCESS;
 }
 
 static int dc_enqueue(void *portal, const struct dsa_hw_desc *wd)
@@ -113,6 +154,38 @@ out:
 	assert(!munmap(base, size));
 }
 
+static void check_fault(u32 batch, u32 kind, u32 mask)
+{
+	static unsigned char src[4 * 8192] __attribute__((aligned(4096)));
+	static struct dc_window w;
+	struct dc_rpc a = { .cfg = { 3, 8192, 4, batch, {} }, .offset = DC_DATA_OFFSET, .count = 1, .length = sizeof(src) };
+	void *base = mmap(NULL, a.offset + a.length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	struct dc_task *tasks = base + DC_TASK_OFFSET;
+	unsigned int i, count = __builtin_popcount(mask);
+	int ret;
+
+	assert(base != MAP_FAILED);
+	fault_src = src;
+	fault_dst = base + a.offset;
+	fault_mask = mask;
+	fault = kind;
+	accepted = attempts = retried = first_queue = 0;
+	for (i = 0; i < sizeof(src); i++)
+		src[i] = (i / 4096 + i) % 251;
+	tasks[0] = (struct dc_task){ (uintptr_t)src, sizeof(src), 0 };
+	ret = dc_run(&a, base, queues, &w);
+	if (kind < 9) {
+		assert(!ret && retried == mask && a.result.fault_resubmits == count);
+		assert(a.result.copies == 4 + count && a.result.submissions == (batch ? 2 : 4 + count));
+		assert(a.result.batches == (batch ? 1U + (count > 1) : 0));
+		assert(a.result.completed == 1 && a.result.bytes == sizeof(src));
+		assert(!memcmp(fault_dst, src, sizeof(src)));
+	} else {
+		assert(ret && a.result.fault_resubmits == (kind == 9));
+	}
+	assert(!munmap(base, a.offset + a.length));
+}
+
 static void check_cpu(void)
 {
 	static unsigned char src[5 * 4096] __attribute__((aligned(4096)));
@@ -154,6 +227,12 @@ int main(void)
 	const u32 counts[] = { 1, 2, 31, 32, 33, 127, 128, 129, 257 };
 
 	check_cpu();
+	for (mode = 0; mode < 2; mode++) {
+		check_fault(mode, 7, 0xa);
+		check_fault(mode, 8, 0x4);
+		for (i = 9; i <= 12; i++)
+			check_fault(mode, i, 1);
+	}
 	for (mode = 0; mode < 2; mode++)
 		for (i = 0; i < sizeof(counts) / sizeof(*counts); i++) {
 			check(counts[i], mode, 32, 4096, 0);

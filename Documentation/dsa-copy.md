@@ -51,6 +51,12 @@ python3 test/others/dsa-copy/summary.py "$OUT/cp1.log" "$OUT/cp2.log"
 6. 全部捕获及必要进程状态采集完成后解冻。主线程按页映射顺序从缓冲区直接写 pages 文件，检查 O_DIRECT、STATX_DIOALIGN、短写和 fsync。页映射、其余镜像、stats-dump 与目录也同步。最后以原子更名发布 inventory.img，完成目录同步后才登记成功。使用本地支持同步语义的存储。禁用压缩、流式输出、去重、懒迁移和 page server。
 7. /run/criu-dsa-copy.PID 用于互斥并记录上一次成功发布的进程和镜像标识。开始新一轮时使旧标识失效。失败时撤销本轮 inventory，不能用它作父镜像。若请求的父镜像与有效标识不符，本轮删除新目录中的父链接并强制全量，输出 fallback=1。避免其他工具同时重置目标的软脏位。恢复不依赖该运行时文件。
 
+## 缺页处理
+
+只对 Memory Move 返回的 `PAGE_FAULT_NOBOF` 恢复。校验操作数、地址和完成字节数，读触源页或原值写触目标页，随后只重提未完成的后缀。Batch 检查每个子项，成功项不重发，剩一个子项时单独提交。地址无效、同一页反复无进展或超过重试上限时本轮失败。
+
+`copy_wd` 包含后缀描述符，减去 `fault_resubmits` 得到原始 Copy WD 数。`submissions` 是 WQ 接受的提交次数，`retries` 仅计队列忙。缺页检查、触页和准备后缀计入当前窗口 I，后续提交轮次继续累计 G、H、I。
+
 ## 计时核对
 
 成功时输出 DSA_COPY_RESULT 与 DSA_COPY_NS。原生同步对照输出 DSA_NATIVE_NS，保留原生冻结期间的页面写入。统计从 cr_dump_tasks 入口开始，到本轮发布及资源释放完毕、输出计时之前结束。外部调度与 CDP 发布耗时单独记录。

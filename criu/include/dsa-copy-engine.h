@@ -7,9 +7,16 @@
 
 #define DC_TIMEOUT_NS 5000000000ULL
 
+/* Per logical move, retained only while its suffix is pending. */
+struct dc_fault {
+	u64 last_page_operand;
+	u32 remaining, budget;
+};
+
 /* Map separately: neither the descriptor lists nor the completion records
  * fit the parasite stack. All batch children have completion records. */
 struct dc_window {
+	struct dc_fault fault[DC_WINDOW];
 	struct dsa_hw_desc copy[DC_WINDOW] __attribute__((aligned(64)));
 	struct dsa_hw_desc outer[DC_WINDOW / 2] __attribute__((aligned(64)));
 	struct dsa_completion_record done[DC_WINDOW] __attribute__((aligned(32)));
@@ -24,7 +31,7 @@ static inline int dc_expired(u64 start, u32 *spins)
 	return !start || dc_now() - start >= DC_TIMEOUT_NS;
 }
 
-static int dc_wait(struct dsa_completion_record *cr, u64 start, struct dc_result *res)
+static int dc_wait(struct dsa_completion_record *cr, u64 start)
 {
 	u32 spins = 0;
 	unsigned char status;
@@ -33,11 +40,7 @@ static int dc_wait(struct dsa_completion_record *cr, u64 start, struct dc_result
 		if (dc_expired(start, &spins))
 			return -1;
 	}
-	if (DSA_COMP_STATUS(status) != DSA_COMP_SUCCESS) {
-		res->status = status;
-		return -1;
-	}
-	return 0;
+	return DSA_COMP_STATUS(status);
 }
 
 static void dc_init_wd(struct dsa_hw_desc *wd, struct dsa_completion_record *cr, u32 opcode)
@@ -47,6 +50,47 @@ static void dc_init_wd(struct dsa_hw_desc *wd, struct dsa_completion_record *cr,
 	wd->opcode = opcode;
 	wd->flags = IDXD_OP_FLAG_CRAV | IDXD_OP_FLAG_RCR;
 	wd->completion_addr = (unsigned long)cr;
+}
+
+/* Same NOBOF recovery as lbr-dev's raw MEMMOVE path. Only touch an
+ * unmasked fault in the indicated operand. Never replay completed bytes. */
+static int dc_recover(struct dc_window *w, u32 i, u32 next, struct dc_result *r)
+{
+	const struct dsa_completion_record *cr = &w->done[i];
+	const struct dsa_hw_desc *wd = &w->copy[i];
+	struct dc_fault fault = w->fault[i];
+	u32 operand = (cr->fault_info >> 1) & 7, partial = cr->bytes_completed;
+	u64 base, page = cr->fault_addr & ~4095ULL;
+	u32 len = wd->xfer_size;
+	volatile unsigned char *addr;
+	unsigned char value;
+
+	/* DSA fault_info: bit 0 masks the address, operands 1/3 are src/dst. */
+	if (cr->result || (cr->fault_info & 1) || (operand != 1 && operand != 3) || partial >= len)
+		return -1;
+	base = operand == 1 ? wd->src_addr : wd->dst_addr;
+	if (base > ~0ULL - len || page < (base & ~4095ULL) || page >= base + len ||
+	    !fault.budget || (fault.last_page_operand == (page | operand) && fault.remaining == len - partial))
+		return -1;
+	fault.last_page_operand = page | operand;
+	fault.remaining = len - partial;
+	fault.budget--;
+
+	addr = (volatile unsigned char *)(unsigned long)cr->fault_addr;
+	value = *addr;
+	if (operand == 3)
+		*addr = value;
+
+	/* next <= i. Compact failed children into already consumed slots. */
+	w->fault[next] = fault;
+	w->copy[next] = *wd;
+	w->copy[next].src_addr += partial;
+	w->copy[next].dst_addr += partial;
+	w->copy[next].xfer_size -= partial;
+	w->copy[next].completion_addr = (unsigned long)&w->done[next];
+	w->done[next] = (struct dsa_completion_record){};
+	r->bytes += partial;
+	return 0;
 }
 
 /* The parasite has no libc. REP MOVSB copies a contiguous task without
@@ -81,7 +125,7 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 	struct dc_result *r = &a->result;
 	const struct dc_config *c = &a->cfg;
 	const struct dc_task *tasks = arena + DC_TASK_OFFSET;
-	u32 pos = 0, part = 0;
+	u32 pos = 0, part = 0, pending = 0;
 	u64 produced = 0;
 
 	if (a->cpu) {
@@ -115,12 +159,13 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 	}
 	if (a->cpu)
 		return dc_copy_cpu(a, arena, tasks);
-	while (pos < a->count) {
-		u32 n = 0, groups = 0, i, accepted, submitted = 0;
+	while (pos < a->count || pending) {
+		u32 n = pending, groups = 0, i, accepted;
 		u64 begin = dc_now(), submit, wait, end;
 		int failed = 0;
 
-		while (n < DC_WINDOW && pos < a->count) {
+		/* Finish this window's faulted moves before starting another. */
+		while (!pending && n < DC_WINDOW && pos < a->count) {
 			struct dsa_hw_desc *wd = &w->copy[n];
 			const struct dc_task *task = &tasks[pos];
 			u32 len = task->copy_len - part;
@@ -135,6 +180,7 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 			wd->src_addr = task->src_addr + part;
 			wd->dst_addr = (unsigned long)arena + a->offset + produced;
 			wd->xfer_size = len;
+			w->fault[n] = (struct dc_fault){ .budget = 2 * (len / 4096) + 2 };
 			produced += len;
 			part += len;
 			if (part == task->copy_len) {
@@ -168,29 +214,47 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 			}
 			a->cursor = (a->cursor + 1) % c->nr_wq;
 			r->submissions++;
-			if (wd->opcode == DSA_OPCODE_BATCH) {
-				submitted++;
-				i += wd->desc_count;
-			} else {
-				i++;
-			}
+			i += wd->opcode == DSA_OPCODE_BATCH ? wd->desc_count : 1;
 		}
 drain:
 		wait = dc_now();
 		accepted = i;
-		/* Even on error, reap all accepted units before tearing down the
-		 * portals. Failed batches may leave unexecuted children. */
-		for (i = 0; i < submitted; i++)
-			if (dc_wait(&w->group[i], wait, r) ||
-			    w->group[i].descs_completed != w->outer[i].desc_count)
+		r->fault_resubmits += pending;
+		pending = 0;
+		/* Reap every accepted unit even after an error. A failed batch
+		 * is recoverable only if all children ran and a child faulted. */
+		for (i = 0; i < accepted;) {
+			u32 first = i, before = pending, count = 1;
+			int outer = DSA_COMP_SUCCESS;
+
+			if (c->batch && accepted - i > 1) {
+				u32 group = i / c->batch_max;
+
+				count = w->outer[group].desc_count;
+				outer = dc_wait(&w->group[group], wait);
+				if ((outer != DSA_COMP_SUCCESS && outer != DSA_COMP_BATCH_FAIL) ||
+				    w->group[group].descs_completed != count) {
+					r->status = w->group[group].status;
+					failed = 1;
+					i += count;
+					continue;
+				}
+			}
+			for (; i < first + count; i++) {
+				int code = dc_wait(&w->done[i], wait);
+
+				if (code == DSA_COMP_SUCCESS) {
+					r->bytes += w->copy[i].xfer_size;
+				} else if (!failed && code == DSA_COMP_PAGE_FAULT_NOBOF &&
+					   !dc_recover(w, i, pending, r)) {
+					pending++;
+				} else {
+					r->status = w->done[i].status;
+					failed = 1;
+				}
+			}
+			if (count > 1 && (outer == DSA_COMP_BATCH_FAIL) != (pending != before))
 				failed = 1;
-		for (i = 0; i < accepted; i++) {
-			if (c->batch && failed && i < groups * c->batch_max)
-				continue;
-			if (dc_wait(&w->done[i], wait, r))
-				failed = 1;
-			else
-				r->bytes += w->copy[i].xfer_size;
 		}
 		end = dc_now();
 		if (failed || !begin || submit < begin || wait < submit || end < wait)
