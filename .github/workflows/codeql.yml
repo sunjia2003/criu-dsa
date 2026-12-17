@@ -1,8 +1,6 @@
 name: "CodeQL"
 
 on:
-  push:
-    branches: [ "criu-dev", "master" ]
   pull_request:
     branches: [ "criu-dev" ]
   schedule:
