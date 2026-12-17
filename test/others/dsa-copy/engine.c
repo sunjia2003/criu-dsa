@@ -113,7 +113,6 @@ static void check(u32 copies, u32 batch, u32 max_batch, u32 move, u32 fail)
 			    .first = 2,
 			    .offset = DC_DATA_OFFSET + 4096,
 			    .count = 1,
-			    .prefault = 1,
 			    .cursor = 2,
 			    .length = copies * move };
 	size_t size = a.offset + a.length;
@@ -200,17 +199,13 @@ static void check_cpu(void)
 	tasks[2] = (struct dc_task){ (u64)(uintptr_t)src, 8192, 0 };
 	tasks[3] = (struct dc_task){ (u64)(uintptr_t)(src + 16384), 4096, 0 };
 	accepted = attempts = fault = 0;
-	for (i = 0; i < 2; i++) {
-		struct dc_rpc a = rpc;
-
-		a.prefault = i;
-		assert(!dc_execute(&a, arena));
-		assert(a.result.bytes == a.length && a.result.completed == 2 && a.result.cpu_ns);
-		assert(!attempts && !accepted && !a.result.copies && !a.result.submissions);
-		assert(!memcmp(arena + a.offset, src, 8192));
-		assert(!memcmp(arena + a.offset + 8192, src + 16384, 4096));
-		assert(!((unsigned char *)arena)[a.offset - 1] && !((unsigned char *)arena)[a.offset + a.length]);
-	}
+	assert(!dc_execute(&rpc, arena));
+	assert(rpc.result.bytes == rpc.length && rpc.result.completed == 2 && rpc.result.cpu_ns);
+	assert(!attempts && !accepted && !rpc.result.copies && !rpc.result.submissions);
+	assert(!memcmp(arena + rpc.offset, src, 8192));
+	assert(!memcmp(arena + rpc.offset + 8192, src + 16384, 4096));
+	assert(!((unsigned char *)arena)[rpc.offset - 1] && !((unsigned char *)arena)[rpc.offset + rpc.length]);
+	rpc.result = (struct dc_result){};
 	rpc.cfg.batch = 1;
 	assert(dc_execute(&rpc, arena));
 	rpc.cfg.batch = 0;

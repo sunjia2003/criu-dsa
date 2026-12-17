@@ -5,7 +5,7 @@
 ## CPU 复制到同一共享缓冲区
 
 本机对照设置 CRIU_DSA_COPY=cpu，CRIU_DSA_BATCH 留空或为 0。
-使用下文相同的 Direct I/O 命令、4 GiB HugeTLB 缓冲区、脏页规则、预触策略及同步发布流程。
+使用下文相同的 Direct I/O 命令、4 GiB HugeTLB 缓冲区、脏页规则、目标缓冲区预分配及同步发布流程。
 每个地址空间扫描完毕后，Parasite 在一次同步 RPC 内按逻辑任务顺序用单线程 REP MOVSB 复制页面。
 已由主机映射的共享内存走相同复制函数。整个过程跳过 WQ 发现、设备映射和硬件提交。
 CPU 与 Batch=1 互斥。CRIU_DSA_COPY=0 仍走原生管道。
@@ -53,6 +53,8 @@ python3 test/others/dsa-copy/summary.py "$OUT/cp1.log" "$OUT/cp2.log"
 
 ## 缺页处理
 
+全量和增量均不再逐页预读源地址。CPU 复制时由内核按需处理缺页。目标缓冲区仍使用 MAP_POPULATE。
+
 只对 Memory Move 返回的 `PAGE_FAULT_NOBOF` 恢复。校验操作数、地址和完成字节数，读触源页或原值写触目标页，随后只重提未完成的后缀。Batch 检查每个子项，成功项不重发，剩一个子项时单独提交。地址无效、同一页反复无进展或超过重试上限时本轮失败。
 
 `copy_wd` 包含后缀描述符，减去 `fault_resubmits` 得到原始 Copy WD 数。`submissions` 是 WQ 接受的提交次数，`retries` 仅计队列忙。缺页检查、触页和准备后缀计入当前窗口 I，后续提交轮次继续累计 G、H、I。
@@ -66,13 +68,13 @@ python3 test/others/dsa-copy/summary.py "$OUT/cp1.log" "$OUT/cp2.log"
 | A | 请求开始至 TIME_FROZEN 起点，含设备发现、缓冲区准备和停进程 |
 | B、C | 非内存上下文采集、VMA 收集 |
 | D、E | 扫描并选择页面、生成逻辑区间与任务 |
-| F | 同步 RPC 减去其内 G、H、I，含映射、全量源页预触及清理 |
+| F | 同步 RPC 扣除 G、H、I 或 CPU 复制时间，含映射及清理 |
 | G、H、I | 构建窗口、提交及重试、最后一次提交后等待与检查 |
 | J | 其余冻结操作，含权限与脏页重置、主机共享映射管理和解冻 |
 | K、L | pages 写入及同步、解冻后的元数据写入及同步 |
 | M | 其余解冻后操作，含文件关闭、目录同步、发布及释放缓冲区 |
 
-按 CLOCK_MONOTONIC 累计纳秒。每轮独立校验 freeze 等于 B 至 J 之和、total 等于 A 加 freeze 再加 K 至 M，两项差值应为零。native_frozen_us 来自原生 TIME_FROZEN 的微秒计时。thaw_to_publish 截止到发布，K+L+M 还包含随后的清理。
+按 CLOCK_MONOTONIC 累计纳秒。每轮独立校验 freeze 等于 B 至 J 之和加上 cpu_ns、total 等于 A 加 freeze 再加 K 至 M，两项差值应为零。native_frozen_us 来自原生 TIME_FROZEN 的微秒计时。thaw_to_publish 截止到发布，K+L+M 还包含随后的清理。
 
 汇总脚本按配置区分首次全量、增量和回退全量，输出均值。C+D 表示 VMA 收集和定位脏页。E+G 表示从选页到构建 WD 的准备。H+I 表示提交到检查完成的墙钟时间，硬件可能已在 H 执行。K/total 表示整页写入及其同步占比，包含元数据时用 (K+L)/total。
 

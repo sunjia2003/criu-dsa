@@ -140,23 +140,6 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 	    a->offset < DC_DATA_OFFSET || (u64)a->offset + a->length > DC_ARENA_BYTES)
 		return -1;
 	tasks += a->first;
-	/* Match the full system's first-touch policy for full capture.
-	 * Shared mappings newly mapped in the host also need source PTEs.
-	 * These reads belong to setup, outside WD construction. */
-	if (a->prefault) {
-		u32 i;
-
-		for (i = 0; i < a->count; i++) {
-			const volatile unsigned char *src = (void *)(unsigned long)tasks[i].src_addr;
-			u64 k;
-
-			if (!tasks[i].copy_len || tasks[i].copy_len % 4096 ||
-			    tasks[i].copy_len > a->length || tasks[i].src_addr + tasks[i].copy_len < tasks[i].src_addr)
-				return -1;
-			for (k = 0; k < tasks[i].copy_len; k += 4096)
-				(void)src[k];
-		}
-	}
 	if (a->cpu)
 		return dc_copy_cpu(a, arena, tasks);
 	while (pos < a->count || pending) {
