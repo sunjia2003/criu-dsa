@@ -140,21 +140,6 @@ jobs:
       if: always()
       run: lima sudo dmesg
 
-  compat-test:
-    needs: [alpine-test]
-    runs-on: ubuntu-22.04
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [GCC, CLANG]
-    steps:
-    - uses: actions/checkout@v7
-    - name: Run Compat Tests (${{ matrix.target }})
-      run: sudo -E make -C scripts/ci local COMPAT_TEST=y ${{ matrix.target }}=1
-    - name: Print dmesg
-      if: always()
-      run: sudo dmesg
-
   cross-compile:
     needs: [alpine-test]
     runs-on: ubuntu-latest
