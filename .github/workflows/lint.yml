@@ -2,8 +2,8 @@ name: Run code linter
 
 on:
   push:
-    branches-ignore: ['baseline/dsa-copy']
-    tags: ['**']
+    branches-ignore: ['baseline/criu-4.3.1-serial-page-copy']
+    tags-ignore: ['DSACopy*', 'criu-4.3.1-cpu-dsa-copy-*', 'criu-4.3.1-serial-page-copy-*']
   pull_request:
 
 # Cancel any preceding run on the pull request.
