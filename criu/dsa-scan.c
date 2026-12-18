@@ -16,7 +16,9 @@
 #include "vma.h"
 #include "log.h"
 
-#define SCAN_PAGES 512U
+/* Bound both the worker's pagemap cache and its worst-case run list.
+ * One handoff covers up to 64 MiB on hosts with 4 KiB pages. */
+#define SCAN_PAGES 16384U
 
 struct scan_run {
 	u64 address;
@@ -278,18 +280,22 @@ int dc_scan_vma(struct dc_scan **pool, struct pstree_item *item, struct vma_area
 {
 	VmaEntry *e = vma->e;
 	struct dc_scan *p;
-	u64 start = e->start;
+	u64 start = e->start, chunk_pages;
 	unsigned int pending = 0;
 
 	if (!*pool && start_pool(pool, item, head))
 		return -1;
 	p = *pool;
+	/* Share medium mappings across the pool. For large mappings amortize
+	 * pagemap reads and worker wakeups over the full block capacity. */
+	chunk_pages = DIV_ROUND_UP(vma_area_len(vma) / PAGE_SIZE, p->count);
+	chunk_pages = min(chunk_pages, (u64)SCAN_PAGES);
 	/* Retire blocks in address order, independently of completion order.
 	 * Drain the VMA before returning to the serial path for special mappings. */
 	while (start < e->end || pending) {
 		while (start < e->end && pending < p->count) {
 			unsigned int i = (p->next + pending) % p->count;
-			u64 end = min((u64)e->end, start + (u64)SCAN_PAGES * PAGE_SIZE);
+			u64 end = min((u64)e->end, start + chunk_pages * PAGE_SIZE);
 
 			submit(&p->worker[i], e, parent, start, end);
 			start = end;
