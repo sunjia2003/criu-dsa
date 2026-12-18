@@ -1,4 +1,4 @@
-# DSA-Copy 串行基线
+# Shared Buffer 整页检查点
 
 基于上游 CRIU v4.3.1（3ce556b7e）。用于持续运行应用的本地整页检查点。选页、软脏位重置、父镜像引用和恢复沿用 CRIU。硬件数据操作只有 Memory Move。没有并行扫描、后台写出、页内差分或常驻内存检查点。
 
@@ -44,6 +44,25 @@ python3 test/others/dsa-copy/summary.py "$OUT/cp1.log" "$OUT/cp2.log"
 ~~~
 
 保留应用本身需要的 CRIU 参数。两组采用相同的 NUMA 绑定、内存策略和输入。恢复时保留整条父链，使用原生 criu restore。比较不同组时应分别启动应用，各自从首次全量开始。
+
+## smaps 预读与网络采集并行
+
+串行基线标签为 `shared-buffer-baseline`。在同一构建上用 `CRIU_DSA_SMAPS_PREFETCH=0`（默认）或 `1` 比较关闭和开启。适用于 CPU Copy、DSA 单条和批量的全量及增量 dump。原生管道要求关闭。开关值非法、读取失败或缓存没有被完整消费时，本轮报错。
+
+开启后，应用冻结期间主线程采集网络状态，一个工作线程依次读取存活进程的 `/proc/<pid>/smaps`。主线程首次解析 VMA 前等待整棵进程树读完，随后按原顺序解析、建链并注入 Parasite。源页 Prefault 和脏页扫描均保持原逻辑。
+
+预读线程默认继承主线程的 CPU 亲和性。若主线程只允许使用一个 CPU，可用 `CRIU_DSA_SMAPS_PREFETCH_CPU` 显式指定另一个可用 CPU。关闭时取消设置该变量。以下命令沿用上面的运行参数，使用新的镜像目录。
+
+~~~bash
+CRIU_DSA_COPY=cpu CRIU_DSA_SMAPS_PREFETCH=1 CRIU_DSA_SMAPS_PREFETCH_CPU=6 \
+    taskset -c 1 ./criu/criu dump -t "$PID" -R --track-mem --image-io-mode direct \
+    -D "$OUT/on" -v2 -o dump.log > "$OUT/on.log"
+python3 test/others/dsa-copy/summary.py --expect-smaps-prefetch 1 "$OUT/on.log"
+~~~
+
+逐轮从 `DSA_COPY_RESULT` 核对 `smaps_prefetch`。开启时，`smaps_used` 应等于存活进程数 `smaps_targets`，且 `smaps_bytes` 大于零。`smaps_cpu` 是读取开始时的 CPU，关闭时为 -1。汇总按开关分组，历史记录缺失时标为未知。指定预期开关后，缺失或不符会导致校验失败。
+
+`smaps_read_ns` 和 `smaps_net_ns` 分别为读线程工作和网络采集的墙钟区间长度。`smaps_overlap_ns` 是两个区间的交集，可能为零。`smaps_wait_ns` 是主线程等待回收读线程的耗时。这些时间都已包含在冻结时间中。开启后阶段 C 仅覆盖主线程收集 VMA 的区间，包含剩余等待和解析，不能代表全部读取开销。
 
 ## 增量检查点如何引用父代
 

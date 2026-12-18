@@ -28,6 +28,7 @@
 #include "pstree.h"
 #include "log.h"
 #include "dsa-copy.h"
+#include "smaps-prefetch.h"
 
 bool dc_enabled, dc_copying;
 
@@ -441,7 +442,7 @@ int dc_begin(pid_t pid)
 	const char *mode = getenv("CRIU_DSA_COPY"), *batch = getenv("CRIU_DSA_BATCH");
 
 	if (!mode && !batch)
-		return 0;
+		return smaps_prefetch_configure(false);
 	if (!mode)
 		mode = "1";
 	if ((strcmp(mode, "0") && strcmp(mode, "1") && strcmp(mode, "cpu")) ||
@@ -460,6 +461,8 @@ int dc_begin(pid_t pid)
 			   .owner = -1,
 			   .state = -1 };
 	dc.cpu = !strcmp(mode, "cpu");
+	if (smaps_prefetch_configure(dc_copying))
+		return -1;
 	dc.cfg.batch = batch && *batch == '1';
 	if (dc.cpu && dc.cfg.batch) {
 		pr_err("CPU shared-buffer capture cannot use DSA Batch\n");
@@ -898,13 +901,17 @@ static void report(void)
 	sum += dc.result.cpu_ns + dc.result.prefault_ns;
 	pr_msg("DSA_COPY_RESULT mode=%s batch=%u incremental=%d fallback=%d wqs=%u window=%u move_max=%u batch_max=%u "
 	       "tasks=%u copy_wd=%llu batch_wd=%llu submissions=%llu retries=%llu bytes=%llu parent_bytes=%llu "
-	       "cpu_ns=%llu prefault_ns=%llu fault_resubmits=%llu\n",
+	       "cpu_ns=%llu prefault_ns=%llu fault_resubmits=%llu "
+	       "smaps_prefetch=%d smaps_targets=%zu smaps_used=%zu smaps_bytes=%llu smaps_cpu=%d "
+	       "smaps_read_ns=%llu smaps_net_ns=%llu smaps_overlap_ns=%llu smaps_wait_ns=%llu\n",
 	       dc.cpu ? "cpu" : "copy", dc.cfg.batch, dc.incremental, dc.fallback, dc.cfg.nr_wq, dc.cpu ? 0 : DC_WINDOW,
 	       dc.cfg.move_max, dc.cfg.batch_max,
 	       dc.ntasks, (unsigned long long)dc.result.copies, (unsigned long long)dc.result.batches,
 	       (unsigned long long)dc.result.submissions, (unsigned long long)dc.result.retries,
 	       (unsigned long long)dc.written, (unsigned long long)dc.parent_bytes, (unsigned long long)dc.result.cpu_ns,
-	       (unsigned long long)dc.result.prefault_ns, (unsigned long long)dc.result.fault_resubmits);
+	       (unsigned long long)dc.result.prefault_ns, (unsigned long long)dc.result.fault_resubmits,
+	       smaps_stats.enabled, smaps_stats.targets, smaps_stats.used, smaps_stats.bytes, smaps_stats.cpu,
+	       smaps_stats.read_ns, smaps_stats.net_ns, smaps_stats.overlap_ns, smaps_stats.wait_ns);
 	pr_msg("DSA_COPY_NS A=%llu B=%llu C=%llu D=%llu E=%llu F=%llu G=%llu H=%llu I=%llu "
 	       "J=%llu K=%llu L=%llu M=%llu freeze=%llu total=%llu thaw_to_publish=%llu "
 	       "native_frozen_us=%llu freeze_delta=%lld total_delta=%lld\n",

@@ -7,6 +7,28 @@ from collections import defaultdict
 from statistics import mean
 
 STAGES = "ABCDEFGHIJKLM"
+SMAPS_COUNTS = ("smaps_targets", "smaps_used", "smaps_bytes")
+SMAPS_TIMES = ("smaps_read", "smaps_net", "smaps_overlap", "smaps_wait")
+SMAPS_METRICS = SMAPS_COUNTS + tuple(k + "_ns" for k in SMAPS_TIMES)
+SMAPS_FIELDS = ("smaps_prefetch", "smaps_cpu") + SMAPS_METRICS
+
+
+def check_smaps(row):
+    if not any(k in row for k in SMAPS_FIELDS):
+        return  # Older builds did not report the prefetch policy.
+    if not all(k in row for k in SMAPS_FIELDS):
+        raise ValueError("incomplete smaps prefetch record")
+    if row["smaps_prefetch"] == 0:
+        if row["smaps_cpu"] != -1 or any(row[k] for k in SMAPS_METRICS):
+            raise ValueError("smaps activity with prefetch disabled")
+        return
+    if row["smaps_prefetch"] != 1 or row["smaps_cpu"] < 0:
+        raise ValueError("invalid smaps prefetch mode or reader CPU")
+    if not 0 < row["smaps_targets"] == row["smaps_used"] or row["smaps_bytes"] <= 0:
+        raise ValueError("prefetched smaps not consumed for every target")
+    max_overlap = min(row["smaps_read_ns"], row["smaps_net_ns"])
+    if row["smaps_wait_ns"] < 0 or not 0 <= row["smaps_overlap_ns"] <= max_overlap:
+        raise ValueError("invalid smaps prefetch timing")
 
 
 def check(row):
@@ -20,6 +42,7 @@ def check(row):
         raise ValueError("partial page")
     if row["mode"] == "native":
         return
+    check_smaps(row)
     if row["freeze_delta"] or row["total_delta"]:
         raise ValueError("nonzero accounting delta")
     cpu = row.get("cpu_ns", 0)
@@ -73,6 +96,8 @@ def rows(log):
                 raise ValueError("missing timing record")
             pending = entry
             continue
+        if any(k in entry for k in SMAPS_FIELDS):
+            raise ValueError("smaps counters must be in DSA_COPY_RESULT")
         if name == "DSA_COPY_NS":
             if pending is None:
                 raise ValueError("missing counter record")
@@ -92,6 +117,18 @@ def summarize(group):
     counts = ["bytes"]
     result = {"mode": first["mode"], "incremental": first["incremental"],
               "fallback": first.get("fallback", 0), "samples": len(group)}
+    result["smaps_prefetch"] = first.get("smaps_prefetch")
+    if any(r.get("smaps_prefetch") != result["smaps_prefetch"] for r in group):
+        raise ValueError("mixed smaps prefetch settings")
+    if "smaps_prefetch" in first:
+        result["smaps_cpus"] = sorted({r["smaps_cpu"] for r in group if r["smaps_cpu"] >= 0})
+        counts.extend(SMAPS_COUNTS)
+        # These intervals overlap existing freeze stages and are diagnostic only.
+        result.update({k + "_ms": mean(r[k + "_ns"] for r in group) / 1e6 for k in SMAPS_TIMES})
+    else:
+        result["smaps_cpus"] = None
+        result.update(dict.fromkeys(SMAPS_COUNTS))
+        result.update(dict.fromkeys(k + "_ms" for k in SMAPS_TIMES))
     if "prefault_ns" in first:
         result["prefault_ms"] = mean(r["prefault_ns"] for r in group) / 1e6
     if first["mode"] == "cpu":
@@ -117,6 +154,8 @@ def summarize(group):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--expect-smaps-prefetch", type=int, choices=(0, 1),
+                        help="reject records with a missing or different smaps prefetch setting")
     parser.add_argument("logs", nargs="+", type=argparse.FileType("r", errors="replace"))
     args = parser.parse_args()
     groups = defaultdict(list)
@@ -125,7 +164,11 @@ def main():
         if not records:
             parser.error("no successful dumps in " + log.name)
         for r in records:
-            keys = ("mode", "incremental", "fallback", "batch", "window", "move_max", "batch_max", "wqs")
+            if args.expect_smaps_prefetch is not None and r.get("smaps_prefetch") != args.expect_smaps_prefetch:
+                parser.error(f"{log.name}: expected smaps_prefetch={args.expect_smaps_prefetch}, "
+                             f"got {r.get('smaps_prefetch', 'missing')}")
+            keys = ("mode", "incremental", "fallback", "batch", "window", "move_max", "batch_max", "wqs",
+                    "smaps_prefetch")
             groups[tuple(r.get(k) for k in keys), "prefault_ns" in r].append(r)
     print(json.dumps([summarize(group) for group in groups.values()], indent=2))
 

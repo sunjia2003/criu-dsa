@@ -44,6 +44,7 @@
 #include "namespaces.h"
 #include "image.h"
 #include "proc_parse.h"
+#include "smaps-prefetch.h"
 #include "parasite.h"
 #include "parasite-syscall.h"
 #include "compel/ptrace.h"
@@ -1904,6 +1905,9 @@ static int cr_dump_finish(int ret)
 {
 	int post_dump_ret = 0;
 	int plugin_ret;
+
+	if (smaps_prefetch_cleanup())
+		ret = -1;
 
 	if (disconnect_from_page_server())
 		ret = -1;

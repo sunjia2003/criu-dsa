@@ -43,6 +43,7 @@
 #include "memfd.h"
 #include "hugetlb.h"
 #include "pidfd.h"
+#include "smaps-prefetch.h"
 
 #include "protobuf.h"
 #include "images/fdinfo.pb-c.h"
@@ -825,15 +826,18 @@ int parse_smaps(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap_t du
 
 	DIR *map_files_dir = NULL;
 	struct bfd f;
+	char *prefetched, *next;
 
 	vm_area_list_init(vma_area_list);
 
-	f.fd = open_proc(pid, "smaps");
-	if (f.fd < 0)
+	if (smaps_prefetch_take(pid, &prefetched))
 		goto err_n;
-
-	if (bfdopenr(&f))
-		goto err_n;
+	next = prefetched;
+	if (!prefetched) {
+		f.fd = open_proc(pid, "smaps");
+		if (f.fd < 0 || bfdopenr(&f))
+			goto err_n;
+	}
 
 	map_files_dir = opendir_proc(pid, "map_files");
 	if (!map_files_dir) /* old kernel? */
@@ -844,7 +848,10 @@ int parse_smaps(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap_t du
 		bool eof;
 		char *str;
 
-		str = breadline(&f);
+		if (prefetched)
+			str = next && *next ? strsep(&next, "\n") : NULL;
+		else
+			str = breadline(&f);
 		if (IS_ERR(str))
 			goto err;
 		eof = (str == NULL);
@@ -930,7 +937,10 @@ int parse_smaps(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap_t du
 	ret = 0;
 
 err:
-	bclose(&f);
+	if (prefetched)
+		free(prefetched);
+	else
+		bclose(&f);
 err_n:
 	close_safe(&vm_file_fd);
 	if (map_files_dir)
