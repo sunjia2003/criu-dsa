@@ -29,6 +29,7 @@
 #include "log.h"
 #include "dsa-copy.h"
 #include "smaps-prefetch.h"
+#include "dsa-scan.h"
 
 bool dc_enabled, dc_copying;
 
@@ -442,7 +443,7 @@ int dc_begin(pid_t pid)
 	const char *mode = getenv("CRIU_DSA_COPY"), *batch = getenv("CRIU_DSA_BATCH");
 
 	if (!mode && !batch)
-		return smaps_prefetch_configure(false);
+		return smaps_prefetch_configure(false) ?: dc_scan_configure(false);
 	if (!mode)
 		mode = "1";
 	if ((strcmp(mode, "0") && strcmp(mode, "1") && strcmp(mode, "cpu")) ||
@@ -461,7 +462,7 @@ int dc_begin(pid_t pid)
 			   .owner = -1,
 			   .state = -1 };
 	dc.cpu = !strcmp(mode, "cpu");
-	if (smaps_prefetch_configure(dc_copying))
+	if (smaps_prefetch_configure(dc_copying) || dc_scan_configure(dc_copying))
 		return -1;
 	dc.cfg.batch = batch && *batch == '1';
 	if (dc.cpu && dc.cfg.batch) {
@@ -518,15 +519,26 @@ int dc_new_image(int type, unsigned long id, struct dc_image **out)
 	return 0;
 }
 
-int dc_append(struct dc_image *im, u64 address, u64 source, u32 flags)
+int dc_append_range(struct dc_image *im, u64 address, u64 source, u32 flags, u32 length)
 {
 	struct dc_task *tasks = dc.arena + DC_TASK_OFFSET;
 	struct dc_range *last = im->nr ? &im->ranges[im->nr - 1] : NULL;
-	bool merge = last && last->flags == flags && last->address + last->length == address &&
-		     (u64)last->length + PAGE_SIZE <= UINT32_MAX;
+	bool merge = last && last->flags == flags && last->address + last->length == address;
+
+	/* Preserve the serial split point for large parent ranges. */
+	if (merge && (u64)last->length + length > UINT32_MAX) {
+		u32 room = (UINT32_MAX & ~(PAGE_SIZE - 1)) - last->length;
+
+		if (room) {
+			if (dc_append_range(im, address, source, flags, room))
+				return -1;
+			return dc_append_range(im, address + room, source + room, flags, length - room);
+		}
+		merge = false;
+	}
 
 	if (flags & PE_PRESENT) {
-		if (dc.next + PAGE_SIZE > dc.limit || dc.next + PAGE_SIZE > UINT32_MAX) {
+		if (dc.next + length > dc.limit || dc.next + length > UINT32_MAX) {
 			pr_err("DSA-Copy page area full at %llu bytes\n", (unsigned long long)dc.next);
 			return -1;
 		}
@@ -539,14 +551,14 @@ int dc_append(struct dc_image *im, u64 address, u64 source, u32 flags)
 			}
 			tasks[dc.ntasks++] = (struct dc_task){ .src_addr = source };
 		}
-		tasks[dc.ntasks - 1].copy_len += PAGE_SIZE;
-		im->length += PAGE_SIZE;
-		dc.next += PAGE_SIZE;
+		tasks[dc.ntasks - 1].copy_len += length;
+		im->length += length;
+		dc.next += length;
 	} else {
-		dc.parent_bytes += PAGE_SIZE;
+		dc.parent_bytes += length;
 	}
 	if (merge) {
-		last->length += PAGE_SIZE;
+		last->length += length;
 		return 0;
 	}
 	if (im->nr == im->capacity) {
@@ -561,8 +573,13 @@ int dc_append(struct dc_image *im, u64 address, u64 source, u32 flags)
 		im->capacity = cap;
 		im->ranges = ptr;
 	}
-	im->ranges[im->nr++] = (struct dc_range){ address, PAGE_SIZE, flags };
+	im->ranges[im->nr++] = (struct dc_range){ address, length, flags };
 	return 0;
+}
+
+int dc_append(struct dc_image *im, u64 address, u64 source, u32 flags)
+{
+	return dc_append_range(im, address, source, flags, PAGE_SIZE);
 }
 
 int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc)
@@ -899,11 +916,15 @@ static void report(void)
 	}
 	/* Both source prefault and CPU copy are exclusive of F and J. */
 	sum += dc.result.cpu_ns + dc.result.prefault_ns;
+	dc_scan_report();
 	pr_msg("DSA_COPY_RESULT mode=%s batch=%u incremental=%d fallback=%d wqs=%u window=%u move_max=%u batch_max=%u "
 	       "tasks=%u copy_wd=%llu batch_wd=%llu submissions=%llu retries=%llu bytes=%llu parent_bytes=%llu "
 	       "cpu_ns=%llu prefault_ns=%llu fault_resubmits=%llu "
 	       "smaps_prefetch=%d smaps_targets=%zu smaps_used=%zu smaps_bytes=%llu smaps_cpu=%d "
-	       "smaps_read_ns=%llu smaps_net_ns=%llu smaps_overlap_ns=%llu smaps_wait_ns=%llu\n",
+	       "smaps_read_ns=%llu smaps_net_ns=%llu smaps_overlap_ns=%llu smaps_wait_ns=%llu "
+	       "host_scan=%d scan_workers=%u scan_pools=%u scan_started=%u scan_active=%u "
+	       "scan_blocks=%llu scan_pages=%llu scan_present=%llu scan_parent=%llu scan_runs=%llu "
+	       "scan_serial_pages=%llu\n",
 	       dc.cpu ? "cpu" : "copy", dc.cfg.batch, dc.incremental, dc.fallback, dc.cfg.nr_wq, dc.cpu ? 0 : DC_WINDOW,
 	       dc.cfg.move_max, dc.cfg.batch_max,
 	       dc.ntasks, (unsigned long long)dc.result.copies, (unsigned long long)dc.result.batches,
@@ -911,7 +932,10 @@ static void report(void)
 	       (unsigned long long)dc.written, (unsigned long long)dc.parent_bytes, (unsigned long long)dc.result.cpu_ns,
 	       (unsigned long long)dc.result.prefault_ns, (unsigned long long)dc.result.fault_resubmits,
 	       smaps_stats.enabled, smaps_stats.targets, smaps_stats.used, smaps_stats.bytes, smaps_stats.cpu,
-	       smaps_stats.read_ns, smaps_stats.net_ns, smaps_stats.overlap_ns, smaps_stats.wait_ns);
+	       smaps_stats.read_ns, smaps_stats.net_ns, smaps_stats.overlap_ns, smaps_stats.wait_ns,
+	       !!dc_scan_stats.workers, dc_scan_stats.workers, dc_scan_stats.pools, dc_scan_stats.started,
+	       dc_scan_stats.active, dc_scan_stats.total.blocks, dc_scan_stats.total.pages, dc_scan_stats.total.present,
+	       dc_scan_stats.total.parent, dc_scan_stats.total.runs, dc_scan_stats.serial_pages);
 	pr_msg("DSA_COPY_NS A=%llu B=%llu C=%llu D=%llu E=%llu F=%llu G=%llu H=%llu I=%llu "
 	       "J=%llu K=%llu L=%llu M=%llu freeze=%llu total=%llu thaw_to_publish=%llu "
 	       "native_frozen_us=%llu freeze_delta=%lld total_delta=%lld\n",

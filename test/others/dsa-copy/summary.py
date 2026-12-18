@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check serial DSA-Copy counters, then average full and incremental dumps separately."""
+"""Check DSA-Copy counters, then average full and incremental dumps separately."""
 
 import argparse
 import json
@@ -11,6 +11,39 @@ SMAPS_COUNTS = ("smaps_targets", "smaps_used", "smaps_bytes")
 SMAPS_TIMES = ("smaps_read", "smaps_net", "smaps_overlap", "smaps_wait")
 SMAPS_METRICS = SMAPS_COUNTS + tuple(k + "_ns" for k in SMAPS_TIMES)
 SMAPS_FIELDS = ("smaps_prefetch", "smaps_cpu") + SMAPS_METRICS
+WORKER_COUNTS = ("blocks", "pages", "present", "parent", "runs")
+SCAN_GROUP = ("host_scan", "scan_workers", "scan_active")
+SCAN_COUNTS = ("scan_pools", "scan_started", "scan_serial_pages") + tuple("scan_" + k for k in WORKER_COUNTS)
+SCAN_FIELDS = SCAN_GROUP + SCAN_COUNTS
+
+
+def check_scan(row):
+    workers = row.get("scan_worker_stats", [])
+    if not workers and not any(k in row for k in SCAN_FIELDS):
+        return  # No evidence about host scanning in older logs.
+    if any(k not in row or row[k] < 0 for k in SCAN_FIELDS):
+        raise ValueError("missing or negative host scan counters")
+    count, pools = row["scan_workers"], row["scan_pools"]
+    if row["host_scan"] != int(count > 0) or count > 8:
+        raise ValueError("invalid host scan configuration")
+    if row["scan_started"] != count * pools or pools > row["scan_blocks"]:
+        raise ValueError("inconsistent scan pool or thread count")
+    # A worker index aggregates the same slot across address-space pools.
+    if [w["index"] for w in workers] != list(range(count if pools else 0)):
+        raise ValueError("duplicate or missing scan worker")
+    if row["scan_active"] != sum(w["blocks"] > 0 for w in workers):
+        raise ValueError("incorrect active worker count")
+    for w in workers:
+        if w["cpu"] < -1 or any(w[k] < 0 for k in WORKER_COUNTS):
+            raise ValueError("invalid scan worker counters")
+        if not w["runs"] <= w["present"] + w["parent"] <= w["pages"]:
+            raise ValueError("invalid scan worker page counts")
+        if w["blocks"] > w["pages"] or bool(w["blocks"]) != bool(w["pages"]):
+            raise ValueError("invalid scan worker coverage")
+    if any(row["scan_" + k] != sum(w[k] for w in workers) for k in WORKER_COUNTS):
+        raise ValueError("scan totals differ from worker counters")
+    if row["scan_present"] * 4096 > row["bytes"] or row["scan_parent"] * 4096 > row["parent_bytes"]:
+        raise ValueError("worker pages exceed the image or parent references")
 
 
 def check_smaps(row):
@@ -43,6 +76,7 @@ def check(row):
     if row["mode"] == "native":
         return
     check_smaps(row)
+    check_scan(row)
     if row["freeze_delta"] or row["total_delta"]:
         raise ValueError("nonzero accounting delta")
     cpu = row.get("cpu_ns", 0)
@@ -82,8 +116,9 @@ def check(row):
 
 def rows(log):
     pending = None
+    workers = []
     for line in log:
-        for name in ("DSA_COPY_RESULT", "DSA_COPY_NS", "DSA_NATIVE_NS"):
+        for name in ("DSA_SCAN_WORKER", "DSA_COPY_RESULT", "DSA_COPY_NS", "DSA_NATIVE_NS"):
             if name + " " in line:
                 break
         else:
@@ -91,23 +126,35 @@ def rows(log):
         parts = line.split(name + " ", 1)[1].split()
         entry = {k: v if k == "mode" else int(v)
                  for k, v in (token.split("=", 1) for token in parts)}
+        if len(entry) != len(parts):
+            raise ValueError(f"duplicate field in {name}")
+        if name == "DSA_SCAN_WORKER":
+            if pending is not None or not all(k in entry for k in ("index", "cpu") + WORKER_COUNTS):
+                raise ValueError("misplaced or incomplete scan worker record")
+            workers.append(entry)
+            continue
         if name == "DSA_COPY_RESULT":
             if pending is not None:
                 raise ValueError("missing timing record")
+            if workers or "host_scan" in entry:
+                entry["scan_worker_stats"] = sorted(workers, key=lambda w: w["index"])
+                workers = []
             pending = entry
             continue
-        if any(k in entry for k in SMAPS_FIELDS):
-            raise ValueError("smaps counters must be in DSA_COPY_RESULT")
+        if any(k in entry for k in SMAPS_FIELDS + SCAN_FIELDS):
+            raise ValueError("prefetch and scan counters must be in DSA_COPY_RESULT")
         if name == "DSA_COPY_NS":
             if pending is None:
                 raise ValueError("missing counter record")
             entry.update(pending)
             pending = None
         else:
+            if workers or pending is not None:
+                raise ValueError("native record inside a copy dump")
             entry["mode"] = "native"
         check(entry)
         yield entry
-    if pending is not None:
+    if pending is not None or workers:
         raise ValueError("truncated log")
 
 
@@ -117,6 +164,18 @@ def summarize(group):
     counts = ["bytes"]
     result = {"mode": first["mode"], "incremental": first["incremental"],
               "fallback": first.get("fallback", 0), "samples": len(group)}
+    if any(r.get(k) != first.get(k) for r in group for k in SCAN_GROUP):
+        raise ValueError("mixed host scan configurations or participation")
+    result.update({k: first.get(k) for k in SCAN_GROUP})
+    if "host_scan" in first:
+        counts.extend(SCAN_COUNTS)
+        result["scan_worker_stats"] = [
+            {"index": i, "cpus": sorted({w["cpu"] for w in slot}),
+             **{k: mean(w[k] for w in slot) for k in WORKER_COUNTS}}
+            for i, slot in enumerate(zip(*(r["scan_worker_stats"] for r in group)))
+        ]
+    else:
+        result.update(dict.fromkeys(SCAN_COUNTS + ("scan_worker_stats",)))
     result["smaps_prefetch"] = first.get("smaps_prefetch")
     if any(r.get("smaps_prefetch") != result["smaps_prefetch"] for r in group):
         raise ValueError("mixed smaps prefetch settings")
@@ -156,6 +215,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expect-smaps-prefetch", type=int, choices=(0, 1),
                         help="reject records with a missing or different smaps prefetch setting")
+    parser.add_argument("--expect-scan-workers", type=int, choices=range(9),
+                        help="require this many configured and active host scan workers (0 requires serial scan)")
     parser.add_argument("logs", nargs="+", type=argparse.FileType("r", errors="replace"))
     args = parser.parse_args()
     groups = defaultdict(list)
@@ -164,11 +225,15 @@ def main():
         if not records:
             parser.error("no successful dumps in " + log.name)
         for r in records:
+            expected = args.expect_scan_workers
+            if expected is not None and (r.get("scan_workers") != expected or r.get("scan_active") != expected):
+                parser.error(f"{log.name}: expected {expected} scan workers, "
+                             f"got configured={r.get('scan_workers')}, active={r.get('scan_active')}")
             if args.expect_smaps_prefetch is not None and r.get("smaps_prefetch") != args.expect_smaps_prefetch:
                 parser.error(f"{log.name}: expected smaps_prefetch={args.expect_smaps_prefetch}, "
                              f"got {r.get('smaps_prefetch', 'missing')}")
             keys = ("mode", "incremental", "fallback", "batch", "window", "move_max", "batch_max", "wqs",
-                    "smaps_prefetch")
+                    "smaps_prefetch") + SCAN_GROUP
             groups[tuple(r.get(k) for k in keys), "prefault_ns" in r].append(r)
     print(json.dumps([summarize(group) for group in groups.values()], indent=2))
 

@@ -21,6 +21,7 @@
 #include "kerndat.h"
 #include "stats.h"
 #include "dsa-copy.h"
+#include "dsa-scan.h"
 #include "vma.h"
 #include "shmem.h"
 #include "uffd.h"
@@ -442,6 +443,13 @@ static int detect_pid_reuse(struct pstree_item *item, struct proc_pid_stat *pps,
 	return 0;
 }
 
+u32 dc_page_flags(struct pstree_item *item, VmaEntry *entry, u64 addr, bool parent, bool dirty)
+{
+	if (parent && page_in_parent(dirty))
+		return PE_PARENT;
+	return PE_PRESENT | (vma_entry_can_be_lazy(entry) && !is_stack(item, addr) ? PE_LAZY : 0);
+}
+
 /* A block holds just the decisions. Preserve runs across block boundaries
  * in dc_append(), and use the native predicates for both kinds of dump. */
 static int scan_copy_vma(struct pstree_item *item, struct vma_area *vma, pmc_t *pmc,
@@ -461,7 +469,7 @@ static int scan_copy_vma(struct pstree_item *item, struct vma_area *vma, pmc_t *
 
 		for (i = 0; i < ARRAY_SIZE(block) && addr < vma->e->end; i++) {
 			struct page_info info = {};
-			u32 flags = PE_PRESENT;
+			u32 flags;
 
 			if (should_dump_page(pmc, vma->e, addr, &info))
 				return -1;
@@ -470,14 +478,11 @@ static int scan_copy_vma(struct pstree_item *item, struct vma_area *vma, pmc_t *
 				addr = info.next;
 				continue;
 			}
-			if (parent && page_in_parent(info.softdirty)) {
-				flags = PE_PARENT;
+			flags = dc_page_flags(item, vma->e, addr, parent, info.softdirty);
+			if (flags == PE_PARENT)
 				holes++;
-			} else {
-				if (vma_entry_can_be_lazy(vma->e) && !is_stack(item, addr))
-					flags |= PE_LAZY;
+			else
 				present++;
-			}
 			block[n].addr = addr;
 			block[n++].flags = flags;
 			addr += PAGE_SIZE;
@@ -497,7 +502,7 @@ static int scan_copy_vma(struct pstree_item *item, struct vma_area *vma, pmc_t *
 static int generate_vma_iovs(struct pstree_item *item, struct vma_area *vma, struct page_pipe *pp,
 			     struct page_xfer *xfer, struct parasite_dump_pages_args *args, struct parasite_ctl *ctl,
 			     pmc_t *pmc, bool has_parent, bool pre_dump, int parent_predump_mode,
-			     struct dc_image *im)
+			     struct dc_image *im, struct dc_scan **pool)
 {
 	u64 vaddr;
 	int ret;
@@ -583,6 +588,18 @@ static int generate_vma_iovs(struct pstree_item *item, struct vma_area *vma, str
 		has_parent = false;
 	}
 
+	/* A worker reads its own slice. Do not first fill the entire VMA here. */
+	if (im && !vma_area_is(vma, VMA_ANON_SHARED)) {
+		const u32 special = VMA_AREA_AIORING | VMA_AREA_SHSTK | VMA_AREA_VDSO | VMA_AREA_VSYSCALL |
+				    VMA_AREA_GUARD | VMA_EXT_PLUGIN;
+
+		if (dc_scan_stats.workers && vma_area_is(vma, VMA_AREA_REGULAR) &&
+		    vma_area_is(vma, VMA_ANON_PRIVATE) && (vma->e->prot & PROT_READ) &&
+		    !(vma->e->flags & MAP_HUGETLB) && !(vma->e->status & special))
+			return dc_scan_vma(pool, item, vma, pmc->vma_head, has_parent, im);
+		dc_scan_stats.serial_pages += (vma->e->end - vma->e->start) / PAGE_SIZE;
+	}
+
 	if (pmc_get_map(pmc, vma))
 		return -1;
 
@@ -617,6 +634,7 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
 	struct vma_area *vma_area;
 	struct page_xfer xfer = { .parent = NULL };
 	struct dc_image *im = NULL;
+	struct dc_scan *pool = NULL;
 	int ret, exit_code = -1;
 	unsigned cpp_flags = 0;
 	unsigned long pmc_size;
@@ -694,12 +712,16 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
 			continue;
 
 		ret = generate_vma_iovs(item, vma_area, pp, &xfer, args, ctl, &pmc, has_parent, mdc->pre_dump,
-					parent_predump_mode, im);
+					parent_predump_mode, im, &pool);
 		if (ret < 0)
 			goto out_xfer;
 	}
 
 	if (im) {
+		ret = dc_scan_close(pool);
+		pool = NULL;
+		if (ret)
+			goto out;
 		dc_switch(DC_FROZEN_OTHER);
 		if (dc_capture(im, ctl, pargs_copy(args)))
 			goto out;
@@ -736,6 +758,8 @@ captured:
 		goto out_xfer;
 	exit_code = 0;
 out_xfer:
+	if (pool)
+		dc_scan_close(pool);
 	if (!mdc->pre_dump && !im)
 		xfer.close(&xfer);
 out_pp:

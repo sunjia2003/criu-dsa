@@ -1,6 +1,6 @@
 # Shared Buffer 整页检查点
 
-基于上游 CRIU v4.3.1（3ce556b7e）。用于持续运行应用的本地整页检查点。选页、软脏位重置、父镜像引用和恢复沿用 CRIU。硬件数据操作只有 Memory Move。没有并行扫描、后台写出、页内差分或常驻内存检查点。
+基于上游 CRIU v4.3.1（3ce556b7e）。用于持续运行应用的本地整页检查点。选页、软脏位重置、父镜像引用和恢复沿用 CRIU。硬件数据操作只有 Memory Move。可独立启用 smaps 预读和多线程页表扫描。主线程在捕获完成、应用解冻后写出镜像。
 
 ## CPU 复制到同一共享缓冲区
 
@@ -63,6 +63,38 @@ python3 test/others/dsa-copy/summary.py --expect-smaps-prefetch 1 "$OUT/on.log"
 逐轮从 `DSA_COPY_RESULT` 核对 `smaps_prefetch`。开启时，`smaps_used` 应等于存活进程数 `smaps_targets`，且 `smaps_bytes` 大于零。`smaps_cpu` 是读取开始时的 CPU，关闭时为 -1。汇总按开关分组，历史记录缺失时标为未知。指定预期开关后，缺失或不符会导致校验失败。
 
 `smaps_read_ns` 和 `smaps_net_ns` 分别为读线程工作和网络采集的墙钟区间长度。`smaps_overlap_ns` 是两个区间的交集，可能为零。`smaps_wait_ns` 是主线程等待回收读线程的耗时。这些时间都已包含在冻结时间中。开启后阶段 C 仅覆盖主线程收集 VMA 的区间，包含剩余等待和解析，不能代表全部读取开销。
+
+## 并行生成脏页任务
+
+CPU Copy 和 DSA Copy 共用下列开关。原生管道保持串行。
+
+| 环境变量 | 配置 |
+|---|---|
+| `CRIU_DSA_HOST_SCAN` | 0 或不设置为串行，1 为并行 |
+| `CRIU_DSA_HOST_SCAN_THREADS` | 仅在开启时设置，1–8，默认 2，不含主线程 |
+| `CRIU_DSA_HOST_SCAN_WORKER_CPUS` | 仅在开启时设置，按工作线程顺序列出互不重复的逻辑 CPU，如 `6,7`。省略时继承的亲和性至少应允许相应数量的逻辑 CPU。 |
+
+双开与双关对照使用同一构建。以下示例中的 CPU 6 先预读 smaps，预读线程结束后可供扫描线程使用。
+
+~~~bash
+# DSA 单条，两项开启，使用默认两个扫描线程
+export CRIU_DSA_COPY=1 CRIU_DSA_BATCH=0
+export CRIU_DSA_SMAPS_PREFETCH=1 CRIU_DSA_SMAPS_PREFETCH_CPU=6
+export CRIU_DSA_HOST_SCAN=1 CRIU_DSA_HOST_SCAN_WORKER_CPUS=6,7
+unset CRIU_DSA_HOST_SCAN_THREADS
+# 按上文命令执行 dump 并校验每份输出
+python3 test/others/dsa-copy/summary.py --expect-smaps-prefetch 1 --expect-scan-workers 2 "$OUT/on.log"
+
+# 两项关闭
+export CRIU_DSA_SMAPS_PREFETCH=0 CRIU_DSA_HOST_SCAN=0
+unset CRIU_DSA_SMAPS_PREFETCH_CPU CRIU_DSA_HOST_SCAN_WORKER_CPUS CRIU_DSA_HOST_SCAN_THREADS
+~~~
+
+主线程按地址将普通、可读的匿名私有映射拆为每块最多 512 页。每个工作线程用独立的 pagemap 缓存识别待复制页和父代页，并合并本块的连续区间。主线程按地址顺序接收结果、跨块合并并分配目标偏移。其他映射沿用原路径。每个地址空间在首次遇到适用映射时建一个线程池，进入页面拷贝前回收所有线程。
+
+`-v2` 下逐轮输出 `DSA_SCAN_WORKER`，按线程编号汇总各地址空间的处理块数、覆盖页数、复制页、父代页、局部区间数和启动时 CPU。跨池 CPU 不一致时记录 -1。覆盖页数含跳过的空洞。结果行中的 `scan_workers` 是每池请求数，`scan_started` 是各池实际创建总数，`scan_active` 是真正处理过块的线程编号数。`scan_serial_pages` 记录串行扫描的私有页地址范围。没有适用映射时保留请求值，启动数和参与数均为零。
+
+并行时 D 包括建池、扫描、等待和回收，E 只计主线程有序合并。局部任务生成与主线程合并可能重叠，跨配置比较使用 D+E。
 
 ## 增量检查点如何引用父代
 

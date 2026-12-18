@@ -36,6 +36,7 @@ int dc_publish(void);
 void dc_abort(void);
 int dc_finish(int ret);
 int dc_new_image(int type, unsigned long id, struct dc_image **out);
+int dc_append_range(struct dc_image *im, u64 address, u64 source, u32 flags, u32 length);
 int dc_append(struct dc_image *im, u64 address, u64 source, u32 flags);
 int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc);
 
