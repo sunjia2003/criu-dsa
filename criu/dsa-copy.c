@@ -607,12 +607,14 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 	}
 	if (ret || r->status || r->completed != dc.ntasks - im->first || r->bytes != im->length ||
 	    r->build_ns > elapsed || r->submit_ns > elapsed || r->wait_ns > elapsed ||
-	    inner > elapsed) {
+	    inner > elapsed || r->prefault_ns > elapsed - inner) {
 		pr_err("DSA-Copy failed id=%lu status=%u completed=%u bytes=%llu expected=%u\n", im->id, r->status,
 		       r->completed, (unsigned long long)r->bytes, im->length);
 		return -1;
 	}
-	dc.ns[ctl ? DC_RPC : DC_FROZEN_OTHER] -= inner;
+	/* Host shmem is charged to J, private page capture to F. */
+	dc.ns[ctl ? DC_RPC : DC_FROZEN_OTHER] -= inner + r->prefault_ns;
+	dc.result.prefault_ns += r->prefault_ns;
 	dc.ns[DC_BUILD] += r->build_ns;
 	dc.ns[DC_SUBMIT] += r->submit_ns;
 	dc.ns[DC_WAIT] += r->wait_ns;
@@ -892,17 +894,17 @@ static void report(void)
 		       (unsigned long long)dc.native_us, (unsigned long long)(dc.published - dc.thaw));
 		return;
 	}
-	/* CPU time is exclusive of RPC setup. G/H/I stay hardware-only. */
-	sum += dc.result.cpu_ns;
+	/* Both source prefault and CPU copy are exclusive of F and J. */
+	sum += dc.result.cpu_ns + dc.result.prefault_ns;
 	pr_msg("DSA_COPY_RESULT mode=%s batch=%u incremental=%d fallback=%d wqs=%u window=%u move_max=%u batch_max=%u "
 	       "tasks=%u copy_wd=%llu batch_wd=%llu submissions=%llu retries=%llu bytes=%llu parent_bytes=%llu "
-	       "cpu_ns=%llu fault_resubmits=%llu\n",
+	       "cpu_ns=%llu prefault_ns=%llu fault_resubmits=%llu\n",
 	       dc.cpu ? "cpu" : "copy", dc.cfg.batch, dc.incremental, dc.fallback, dc.cfg.nr_wq, dc.cpu ? 0 : DC_WINDOW,
 	       dc.cfg.move_max, dc.cfg.batch_max,
 	       dc.ntasks, (unsigned long long)dc.result.copies, (unsigned long long)dc.result.batches,
 	       (unsigned long long)dc.result.submissions, (unsigned long long)dc.result.retries,
 	       (unsigned long long)dc.written, (unsigned long long)dc.parent_bytes, (unsigned long long)dc.result.cpu_ns,
-	       (unsigned long long)dc.result.fault_resubmits);
+	       (unsigned long long)dc.result.prefault_ns, (unsigned long long)dc.result.fault_resubmits);
 	pr_msg("DSA_COPY_NS A=%llu B=%llu C=%llu D=%llu E=%llu F=%llu G=%llu H=%llu I=%llu "
 	       "J=%llu K=%llu L=%llu M=%llu freeze=%llu total=%llu thaw_to_publish=%llu "
 	       "native_frozen_us=%llu freeze_delta=%lld total_delta=%lld\n",

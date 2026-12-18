@@ -25,7 +25,8 @@ def check(row):
     cpu = row.get("cpu_ns", 0)
     if cpu < 0 or (row["mode"] != "cpu" and cpu):
         raise ValueError("unexpected CPU copy time")
-    if row["freeze"] != sum(row[k] for k in "BCDEFGHIJ") + cpu:
+    prefault = row.get("prefault_ns", 0)
+    if prefault < 0 or row["freeze"] != sum(row[k] for k in "BCDEFGHIJ") + cpu + prefault:
         raise ValueError("overlap or gap during freeze")
     if row["total"] != row["freeze"] + sum(row[k] for k in "AKLM"):
         raise ValueError("overlap or gap outside freeze")
@@ -91,6 +92,8 @@ def summarize(group):
     counts = ["bytes"]
     result = {"mode": first["mode"], "incremental": first["incremental"],
               "fallback": first.get("fallback", 0), "samples": len(group)}
+    if "prefault_ns" in first:
+        result["prefault_ms"] = mean(r["prefault_ns"] for r in group) / 1e6
     if first["mode"] == "cpu":
         ns.extend(STAGES)
         counts.extend(("tasks", "parent_bytes", "submissions", "wqs"))
@@ -123,7 +126,7 @@ def main():
             parser.error("no successful dumps in " + log.name)
         for r in records:
             keys = ("mode", "incremental", "fallback", "batch", "window", "move_max", "batch_max", "wqs")
-            groups[tuple(r.get(k) for k in keys)].append(r)
+            groups[tuple(r.get(k) for k in keys), "prefault_ns" in r].append(r)
     print(json.dumps([summarize(group) for group in groups.values()], indent=2))
 
 

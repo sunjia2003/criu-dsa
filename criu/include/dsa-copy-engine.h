@@ -141,9 +141,9 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 		return -1;
 	tasks += a->first;
 	/* Match the full system's first-touch policy for full capture.
-	 * Shared mappings newly mapped in the host also need source PTEs.
-	 * These reads belong to setup, outside WD construction. */
+	 * Shared mappings newly mapped in the host also need source PTEs. */
 	if (a->prefault) {
+		u64 begin = dc_now(), end;
 		u32 i;
 
 		for (i = 0; i < a->count; i++) {
@@ -156,6 +156,10 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 			for (k = 0; k < tasks[i].copy_len; k += 4096)
 				(void)src[k];
 		}
+		end = dc_now();
+		if (!begin || end < begin)
+			return -1;
+		r->prefault_ns = end - begin;
 	}
 	if (a->cpu)
 		return dc_copy_cpu(a, arena, tasks);

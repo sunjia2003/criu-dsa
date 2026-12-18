@@ -148,6 +148,7 @@ static void check(u32 copies, u32 batch, u32 max_batch, u32 move, u32 fail)
 	assert(a.result.retries == submitted && a.result.copies == copies && a.result.batches == groups);
 	assert(a.result.completed == 1 && a.result.bytes == a.length && a.cursor == (first_queue + accepted) % 3);
 	assert(!memcmp(base + a.offset, source, a.length));
+	assert(a.result.prefault_ns == 1);
 	assert(a.result.build_ns == a.result.submit_ns && a.result.wait_ns == a.result.build_ns);
 	assert(a.result.wait_ns == (copies + DC_WINDOW - 1) / DC_WINDOW);
 out:
@@ -205,7 +206,8 @@ static void check_cpu(void)
 
 		a.prefault = i;
 		assert(!dc_execute(&a, arena));
-		assert(a.result.bytes == a.length && a.result.completed == 2 && a.result.cpu_ns);
+		assert(a.result.bytes == a.length && a.result.completed == 2 && a.result.cpu_ns == 1);
+		assert(a.result.prefault_ns == i);
 		assert(!attempts && !accepted && !a.result.copies && !a.result.submissions);
 		assert(!memcmp(arena + a.offset, src, 8192));
 		assert(!memcmp(arena + a.offset + 8192, src + 16384, 4096));

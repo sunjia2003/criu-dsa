@@ -11,7 +11,7 @@
 CPU 与 Batch=1 互斥。CRIU_DSA_COPY=0 仍走原生管道。
 
 结果行的 mode=cpu 表示此对照。cpu_ns 单列 CPU 复制循环时间，G、H、I 和硬件计数均为零。
-CPU 路径的冻结时间等于 B 至 J 之和再加 cpu_ns，F 已扣除 CPU 复制。
+prefault_ns 单列源页预触时间。私有页的预触和复制时间从 F 扣除，共享页的预触和复制时间从 J 扣除。
 整个捕获区间按原有逻辑处理，主机直接复制共享页时的其余管理开销计入 J。
 
 ## 运行
@@ -78,13 +78,14 @@ CPU Copy 与 DSA Copy 使用相同的源页预触策略。全量时预读待复�
 | A | 请求开始至 TIME_FROZEN 起点，含设备发现、缓冲区准备和停进程 |
 | B、C | 非内存上下文采集、VMA 收集 |
 | D、E | 扫描并选择页面、生成逻辑区间与任务 |
-| F | 同步 RPC 扣除 G、H、I 或 CPU 复制时间，含映射及清理 |
+| F | 同步 RPC 扣除源页预触和复制（G、H、I 或 CPU 复制），含映射及清理 |
+| prefault_ns | 源页预触循环，从首次读页前到所有源页预读结束。按地址空间累计 |
 | G、H、I | 构建窗口、提交及重试、最后一次提交后等待与检查 |
 | J | 其余冻结操作，含权限与脏页重置、主机共享映射管理和解冻 |
 | K、L | pages 写入及同步、解冻后的元数据写入及同步 |
 | M | 其余解冻后操作，含文件关闭、目录同步、发布及释放缓冲区 |
 
-按 CLOCK_MONOTONIC 累计纳秒。每轮独立校验 freeze 等于 B 至 J 之和加上 cpu_ns、total 等于 A 加 freeze 再加 K 至 M，两项差值应为零。native_frozen_us 来自原生 TIME_FROZEN 的微秒计时。thaw_to_publish 截止到发布，K+L+M 还包含随后的清理。
+按 CLOCK_MONOTONIC 累计纳秒。每轮独立校验 freeze 等于 B 至 J 之和加上 cpu_ns 和 prefault_ns，total 等于 A 加 freeze 再加 K 至 M，两项差值应为零。native_frozen_us 来自原生 TIME_FROZEN 的微秒计时。thaw_to_publish 截止到发布，K+L+M 还包含随后的清理。
 
 汇总脚本按配置区分首次全量、增量和回退全量，输出均值。C+D 表示 VMA 收集和定位脏页。E+G 表示从选页到构建 WD 的准备。H+I 表示提交到检查完成的墙钟时间，硬件可能已在 H 执行。K/total 表示整页写入及其同步占比，包含元数据时用 (K+L)/total。
 
