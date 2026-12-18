@@ -63,7 +63,7 @@ python3 test/others/dsa-copy/summary.py "$OUT/cp1.log" "$OUT/cp2.log"
 
 ## 缺页处理
 
-全量和增量均不再逐页预读源地址。CPU 复制时由内核按需处理缺页。目标缓冲区仍使用 MAP_POPULATE。
+CPU Copy 与 DSA Copy 使用相同的源页预触策略。全量时预读待复制的私有页，增量时跳过私有页预触。Host 新映射的共享内存每轮都预触。每个待预触的 4 KiB 页读取一个字节。目标缓冲区仍使用 MAP_POPULATE。
 
 只对 Memory Move 返回的 `PAGE_FAULT_NOBOF` 恢复。校验操作数、地址和完成字节数，读触源页或原值写触目标页，随后只重提未完成的后缀。Batch 检查每个子项，成功项不重发，剩一个子项时单独提交。地址无效、同一页反复无进展或超过重试上限时本轮失败。
 

@@ -580,6 +580,7 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 				.cpu = dc.cpu,
 				.cursor = dc.cursor,
 				.first = im->first,
+				.prefault = !ctl || !dc.incremental,
 				.count = dc.ntasks - im->first,
 				.offset = im->offset,
 				.length = im->length };
