@@ -13,6 +13,7 @@
 #include "page.h"
 #include "pstree.h"
 #include "smaps-prefetch.h"
+#include "dsa-scan.h"
 #include "util.h"
 
 struct smaps_input {
@@ -185,6 +186,8 @@ int smaps_prefetch_start(void)
 		pr_err("Can't initialize smaps reader: %s\n", strerror(error ? error : restore_error));
 		return -1;
 	}
+	if (count == 1 && dc_scan_early_start(root_item))
+		return -1;
 	prefetch.net_begin = now_ns();
 	return 0;
 }
@@ -218,6 +221,12 @@ static int prefetch_join(void)
 	if (prefetch.error) {
 		pr_err("smaps reader failed (pid %d): %s\n", prefetch.failed_pid, strerror(prefetch.error));
 		return -1;
+	}
+	if (dc_scan_stats.fixed_edges) {
+		dc_scan_stats.read_begin = prefetch.read_begin;
+		dc_scan_stats.read_end = prefetch.read_end;
+		dc_scan_stats.net_begin = prefetch.net_begin;
+		dc_scan_stats.net_end = prefetch.net_end;
 	}
 	smaps_stats.read_ns = prefetch.read_end - prefetch.read_begin;
 	smaps_stats.net_ns = prefetch.net_end - prefetch.net_begin;

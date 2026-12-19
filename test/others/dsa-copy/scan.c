@@ -15,6 +15,7 @@ void print_on_level(unsigned int level, const char *format, ...)
 
 static struct page_region input[128];
 static unsigned int fills;
+static bool trailing_region;
 
 int pmc_fill(pmc_t *pmc, u64 start, u64 end)
 {
@@ -29,8 +30,12 @@ int pmc_fill(pmc_t *pmc, u64 start, u64 end)
 
 			*r = input[i];
 			r->start = max((u64)r->start, start);
-			r->end = min((u64)r->end, (u64)pmc->end);
+			/* Model a filled ioctl vector with regions extending
+			 * beyond the actual walk_end, including a trailing PMD. */
+			r->end = min((u64)r->end, trailing_region ? end : (u64)pmc->end);
 		}
+	if (trailing_region && pmc->end < end && !pmc->regs_len)
+		pmc->regs[pmc->regs_len++] = (struct page_region){ pmc->end, end, PAGE_IS_PRESENT };
 	fills++;
 	return 0;
 }
@@ -58,6 +63,134 @@ static void compare(struct scan_worker *w)
 		assert(expected == actual);
 	}
 	assert(w->counts.range_pages == w->counts.present + w->counts.parent);
+}
+
+u64 dc_scan_now(void)
+{
+	static u64 ticks;
+	return ++ticks;
+}
+
+/* Cancel from the host both before the worker enters its loop and while
+ * it may be sampling. No consumption or teardown before the IDLE fence. */
+static void check_stop(struct scan_worker *w)
+{
+	struct dc_scan *p = calloc(1, sizeof(*p) + 2 * sizeof(*w));
+	struct scan_worker *other;
+	unsigned int i;
+
+	assert(p);
+	early.pool = p;
+	other = &p->worker[1];
+	other->pmc = w->pmc;
+	other->started = true;
+	assert(!pthread_mutex_init(&other->lock, NULL));
+	assert(!pthread_cond_init(&other->changed, NULL));
+	for (i = 0; i < 32; i++) {
+		early.cancel = early.stopped = false;
+		early.blocks = early.regions = early.covered = 0;
+		other->state = PRESCAN;
+		assert(!pthread_create(&other->thread, NULL, scan_loop, other));
+		if (i % 2)
+			usleep(50);
+		dc_scan_early_stop();
+		pthread_mutex_lock(&other->lock);
+		assert(other->state == IDLE && (early.stopped || early.covered == 512));
+		other->state = STOP;
+		pthread_cond_signal(&other->changed);
+		pthread_mutex_unlock(&other->lock);
+		assert(!pthread_join(other->thread, NULL));
+	}
+	pthread_cond_destroy(&other->changed);
+	pthread_mutex_destroy(&other->lock);
+	early.pool = NULL;
+	free(p);
+}
+
+static void check_early(struct scan_worker *w)
+{
+	struct pstree_item *item = w->item;
+	struct pid pid = { .real = 12, .ns = { { .virt = 12 } } };
+	ThreadCoreEntry tc = {};
+	CoreEntry core = { .thread_core = &tc };
+	CoreEntry *cores[] = { &core, &core };
+	RseqEntry rseq = { .rseq_abi_pointer = PAGE_SIZE, .rseq_abi_size = 32 };
+	VmaEntry hint = w->entry, *hints[] = { &hint };
+	MmEntry mm = { .n_vmas = 1, .vmas = hints };
+	struct vma_area vma = { .e = &w->entry, .scan_stable = true };
+	const struct early_block *b;
+	unsigned int old_fills;
+	u64 lo = PAGE_SIZE, mid = 257 * PAGE_SIZE, hi = 513 * PAGE_SIZE;
+
+	item->pid = &pid;
+	item->core = cores;
+	dmpi(item)->thread_sp[0] = dmpi(item)->thread_sp[1] = hi + PAGE_SIZE;
+	kdat.task_size = hi + PAGE_SIZE;
+	dc_scan_stats.workers = 2;
+	hint.prot = PROT_READ | PROT_WRITE;
+	hint.end = hi;
+	w->entry = hint;
+	w->parent = true;
+	early.cache = malloc(sizeof(*early.cache));
+	assert(early.cache);
+	early.item = item;
+	early.mm = &mm;
+	trailing_region = true;
+	memset(input, 0, sizeof(input));
+	input[0] = (struct page_region){ lo, lo + PAGE_SIZE, PAGE_IS_PRESENT };
+	input[1] = (struct page_region){ lo + PAGE_SIZE, mid, PAGE_IS_PRESENT | PAGE_IS_SOFT_DIRTY };
+	prescan(w);
+	assert(early.blocks == 2 && early.covered == 512);
+	assert(!lookup(item, &vma, false, lo, mid));
+	pid.ns[0].virt = 13;
+	assert(!lookup(item, &vma, true, lo, mid));
+	pid.ns[0].virt = 12;
+	assert(reusable(item, &vma, &hint));
+	vma.scan_stable = false;
+	assert(!lookup(item, &vma, true, lo, mid));
+	early.next = 0;
+	vma.scan_stable = true;
+	tc.rseq_entry = &rseq;
+	assert(!reusable(item, &vma, &hint));
+	tc.rseq_entry = NULL;
+	dmpi(item)->thread_sp[0] = mid;
+	assert(!reusable(item, &vma, &hint));
+	dmpi(item)->thread_sp[0] = hi;
+	w->entry.prot = PROT_READ;
+	assert(!reusable(item, &vma, &hint));
+	w->entry.prot |= PROT_EXEC;
+	assert(!candidate(&w->entry));
+	w->entry = hint;
+	w->entry.end += PAGE_SIZE;
+	assert(!reusable(item, &vma, &hint));
+	w->entry = hint;
+	b = lookup(item, &vma, true, lo, mid);
+	assert(b && b->nr);
+	old_fills = fills;
+	w->saved = b;
+	w->entry.end = mid;
+	w->counts = (struct dc_scan_counts){};
+	assert(!classify(w) && w->counts.reused == 256 && w->counts.parent == 1 && w->counts.present == 255);
+	w->entry = hint;
+	w->saved = lookup(item, &vma, true, mid, hi);
+	assert(w->saved && !w->saved->nr);
+	w->entry.start = mid;
+	assert(!classify(w) && !w->nr && fills == old_fills && w->counts.reused == 512);
+	assert(!lookup(item, &vma, true, hi, hi + PAGE_SIZE));
+	w->saved = NULL;
+	w->entry = hint;
+	assert(!classify(w) && fills > old_fills && w->counts.reused == 512);
+	early.blocks = early.covered = 0;
+	early.regions = EARLY_REGIONS - 1;
+	prescan(w);
+	assert(early.full && !early.covered && !early.blocks);
+	early.cancel = true;
+	early.full = false;
+	prescan(w);
+	assert(early.stopped && !early.covered && !early.blocks);
+	check_stop(w);
+	free(early.cache);
+	puts("Prescan consumption, empty coverage, invalidation, capacity and cancellation passed");
 }
 
 int main(void)
@@ -105,6 +238,9 @@ int main(void)
 		compare(&w);
 	}
 	assert(fills > 128);
+	assert(!pthread_mutex_init(&w.lock, NULL));
+	check_early(&w);
+	pthread_mutex_destroy(&w.lock);
 	free(item);
 	puts("Range classification matches per-page oracle");
 	return 0;

@@ -124,7 +124,7 @@ bool handle_vma_plugin(int *fd, struct stat *stat)
 }
 
 static void __parse_vmflags(char *buf, u32 *flags, u64 *madv, int *io_pf,
-			    int *shstk, bool *no_ac)
+			    int *shstk, bool *no_ac, bool *stable)
 {
 	char *tok;
 
@@ -138,7 +138,13 @@ static void __parse_vmflags(char *buf, u32 *flags, u64 *madv, int *io_pf,
 
 #define _vmflag_match(_t, _s) (_t[0] == _s[0] && _t[1] == _s[1])
 
+	if (stable)
+		*stable = true;
 	do {
+		/* VM_SOFTDIRTY also marks a new mapping at an old address. */
+		if (stable && (_vmflag_match(tok, "sd") || _vmflag_match(tok, "um") ||
+			       _vmflag_match(tok, "uw") || _vmflag_match(tok, "mg")))
+			*stable = false;
 		/* mmap() block */
 		if (_vmflag_match(tok, "gd"))
 			*flags |= MAP_GROWSDOWN;
@@ -192,7 +198,7 @@ void parse_vmflags(char *buf, u32 *flags, u64 *madv, int *io_pf)
 	int shstk = 0;
 	bool no_ac = false;
 
-	__parse_vmflags(buf, flags, madv, io_pf, &shstk, &no_ac);
+	__parse_vmflags(buf, flags, madv, io_pf, &shstk, &no_ac, NULL);
 }
 
 static void parse_vma_vmflags(char *buf, struct vma_area *vma_area)
@@ -202,7 +208,7 @@ static void parse_vma_vmflags(char *buf, struct vma_area *vma_area)
 	bool no_ac = false;
 
 	__parse_vmflags(buf, &vma_area->e->flags, &vma_area->e->madv, &io_pf,
-			&shstk, &no_ac);
+			&shstk, &no_ac, &vma_area->scan_stable);
 
 	if (shstk)
 		vma_area->e->status |= VMA_AREA_SHSTK;

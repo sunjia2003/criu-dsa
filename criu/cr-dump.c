@@ -68,6 +68,7 @@
 #include "kerndat.h"
 #include "stats.h"
 #include "dsa-copy.h"
+#include "dsa-scan.h"
 #include "mem.h"
 #include "page-pipe.h"
 #include "posix-timer.h"
@@ -1477,6 +1478,7 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 		goto err;
 	}
 
+	dc_scan_early_stop();
 	ret = dump_task_rseq(pid, item);
 	if (ret) {
 		pr_err("Dump %d rseq failed %d\n", pid, ret);
@@ -1906,6 +1908,8 @@ static int cr_dump_finish(int ret)
 	int post_dump_ret = 0;
 	int plugin_ret;
 
+	if (dc_scan_early_cleanup())
+		ret = -1;
 	if (smaps_prefetch_cleanup())
 		ret = -1;
 

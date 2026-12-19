@@ -15,6 +15,12 @@
 #include "stats.h"
 #include "vma.h"
 #include "log.h"
+#include "cr_options.h"
+#include "kerndat.h"
+#include "namespaces.h"
+#include "protobuf.h"
+#include "servicefd.h"
+#include "images/mm.pb-c.h"
 
 /* Bound both the worker's pagemap cache and its worst-case run list.
  * One handoff covers up to 64 MiB on hosts with 4 KiB pages. */
@@ -31,7 +37,9 @@ struct scan_worker {
 	pthread_t thread;
 	pthread_mutex_t lock;
 	pthread_cond_t changed;
-	enum { IDLE, SCANNING, STOP } state;
+	enum { IDLE, PRESCAN, SCANNING, STOP } state;
+	bool started;
+	const struct early_block *saved;
 	struct pstree_item *item;
 	pmc_t pmc;
 	VmaEntry entry;
@@ -53,6 +61,181 @@ static struct {
 	struct dc_scan_counts counts;
 } slots[DC_SCAN_MAX_WORKERS];
 
+/* Only direct-parent address hints survive until the frozen mm is inspected.
+ * The actual regions are from this dump. A block with zero regions is a hit. */
+#define EARLY_BLOCKS 512U
+#define EARLY_REGIONS (256U * 1024U)
+
+struct early_block {
+	VmaEntry *hint;
+	u64 start, end;
+	unsigned int first, nr;
+};
+
+struct early_cache {
+	struct early_block blocks[EARLY_BLOCKS];
+	struct page_region regions[EARLY_REGIONS];
+};
+
+static struct {
+	struct dc_scan *pool;
+	struct pstree_item *item;
+	MmEntry *mm;
+	struct early_cache *cache;
+	unsigned int blocks, next, regions;
+	unsigned long long begin, end, covered, changed, unsafe;
+	int cpu;
+	const char *reason;
+	bool cancel, stopped, full, failed;
+} early;
+
+static u64 block_pages(const VmaEntry *e, unsigned int workers)
+{
+	return min((u64)DIV_ROUND_UP(vma_entry_len(e) / PAGE_SIZE, workers), (u64)SCAN_PAGES);
+}
+
+static bool candidate(const VmaEntry *e)
+{
+	const u32 required = VMA_AREA_REGULAR | VMA_ANON_PRIVATE;
+
+	return e->start < e->end && e->end <= kdat.task_size && !((e->start | e->end) & (PAGE_SIZE - 1)) &&
+	       vma_entry_len(e) >= 512UL * PAGE_SIZE && (e->status & required) == required &&
+	       !(e->status & ~(required | VMA_AREA_HEAP | VMA_AREA_NOT_ACCOUNTABLE)) &&
+	       (e->flags & (MAP_ANONYMOUS | MAP_PRIVATE)) == (MAP_ANONYMOUS | MAP_PRIVATE) &&
+	       !(e->flags & ~(MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE)) &&
+	       (e->prot & PROT_READ) && !(e->prot & PROT_EXEC);
+}
+
+/* A full ioctl vector may already describe the trailing PMD even
+ * though walk_end sends the next scan back to that PMD. Keep only the
+ * confirmed portion of each walk, as classify_regions does in R1. */
+static bool save_walk(const pmc_t *pmc, u64 start)
+{
+	const struct page_region *r = pmc->regs;
+	struct page_region *dst = early.cache->regions + early.regions;
+	size_t n = pmc->regs_len;
+
+	while (n && r[n - 1].start >= pmc->end)
+		n--;
+	while (n && r->end <= start) {
+		r++;
+		n--;
+	}
+	if (!n)
+		return true;
+	if (n > EARLY_REGIONS - early.regions)
+		return false;
+	memcpy(dst, r, n * sizeof(*r));
+	dst->start = max((u64)dst->start, start);
+	dst[n - 1].end = min((u64)dst[n - 1].end, (u64)pmc->end);
+	early.regions += n;
+	return true;
+}
+
+/* Publish only complete blocks. A short walk or cancellation never converts
+ * uninspected addresses into holes. No stack or parent decision here. */
+static void prescan(struct scan_worker *w)
+{
+	pmc_t *pmc = &w->pmc;
+	size_t i;
+
+	if (!pmc->regs) {
+		early.failed = true;
+		return;
+	}
+	for (i = 0; i < early.mm->n_vmas; i++) {
+		VmaEntry *e = early.mm->vmas[i];
+		u64 start, step;
+
+		if (!candidate(e))
+			continue;
+		step = block_pages(e, dc_scan_stats.workers) * PAGE_SIZE;
+		for (start = e->start; start < e->end;) {
+			u64 end = min((u64)e->end, start + step), addr = start;
+			unsigned int first = early.regions;
+
+			if (early.blocks == EARLY_BLOCKS) {
+				early.full = true;
+				return;
+			}
+			while (addr < end) {
+				pthread_mutex_lock(&w->lock);
+				early.stopped = early.cancel;
+				pthread_mutex_unlock(&w->lock);
+				if (early.stopped)
+					return;
+				if (pmc_fill(pmc, addr, end) || pmc->end <= addr || pmc->end > end ||
+				    (pmc->end & (PAGE_SIZE - 1))) {
+					early.failed = true;
+					return;
+				}
+				if (!save_walk(pmc, addr)) {
+					early.full = true;
+					return;
+				}
+				addr = pmc->end;
+			}
+			early.cache->blocks[early.blocks++] =
+				(struct early_block){ e, start, end, first, early.regions - first };
+			early.covered += (end - start) / PAGE_SIZE;
+			start = end;
+		}
+	}
+}
+
+/* This is called only at the normal D entry, after PID reuse detection,
+ * final VMA parsing and register capture. Injection uses executable code,
+ * its own mapping and stack. Reject user stacks and kernel-updated rseq
+ * areas as well as mappings marked new/remapped in this generation. */
+static bool reusable(struct pstree_item *item, const struct vma_area *vma, const VmaEntry *hint)
+{
+	const VmaEntry *e = vma->e;
+	int i;
+
+	if (!vma->scan_stable || !candidate(e) || e->start != hint->start || e->end != hint->end ||
+	    e->flags != hint->flags || e->prot != hint->prot || e->status != hint->status ||
+	    e->pgoff != hint->pgoff || e->madv != hint->madv || !dmpi(item)->thread_sp)
+		return false;
+	for (i = 0; i < item->nr_threads; i++) {
+		u64 sp = dmpi(item)->thread_sp[i];
+		RseqEntry *r = item->core[i]->thread_core->rseq_entry;
+
+		if (sp >= e->start && sp < e->end)
+			return false;
+		if (r && r->rseq_abi_pointer && r->rseq_abi_pointer < e->end &&
+		    (r->rseq_abi_pointer >= e->start || e->start - r->rseq_abi_pointer < r->rseq_abi_size))
+			return false;
+	}
+	return true;
+}
+
+static const struct early_block *lookup(struct pstree_item *item, struct vma_area *vma, bool parent,
+					u64 start, u64 end)
+{
+	struct early_block *b;
+	u64 pages = (end - start) / PAGE_SIZE;
+
+	if (item != early.item)
+		return NULL;
+	if (!parent || vpid(item) != item->pid->real) {
+		early.reason = "parent_or_pid";
+		return NULL;
+	}
+	while (early.next < early.blocks && early.cache->blocks[early.next].start < start)
+		early.next++;
+	b = early.next < early.blocks ? &early.cache->blocks[early.next] : NULL;
+	if (!b || b->start != start || b->end != end) {
+		early.changed += pages;
+		return NULL;
+	}
+	early.next++;
+	if (!reusable(item, vma, b->hint)) {
+		early.unsafe += pages;
+		return NULL;
+	}
+	return b;
+}
+
 int dc_scan_configure(bool copying)
 {
 	const char *enable = getenv("CRIU_DSA_HOST_SCAN");
@@ -62,6 +245,9 @@ int dc_scan_configure(bool copying)
 	unsigned int i, n = 2;
 
 	memset(&dc_scan_stats, 0, sizeof(dc_scan_stats));
+	memset(&early, 0, sizeof(early));
+	early.cpu = -1;
+	early.reason = "disabled";
 	memset(slots, 0, sizeof(slots));
 	if (!enable || !strcmp(enable, "0")) {
 		if (!count && !cpus)
@@ -143,8 +329,11 @@ static int classify_regions(struct scan_worker *w, const struct page_region *reg
 
 		if (addr >= limit)
 			continue;
-		if (addr < cursor || ((addr | limit) & (PAGE_SIZE - 1)))
+		if (addr < cursor || ((addr | limit) & (PAGE_SIZE - 1))) {
+			pr_err("Inconsistent pagemap at %lx-%lx index %zu of %zu after %lx (saved %d)\n",
+			       (long)addr, (long)limit, i, nr, (long)cursor, !!w->saved);
 			return -1;
+		}
 		w->visits += (addr > cursor) + (limit - addr) / PAGE_SIZE;
 		cursor = limit;
 		if (regs[i].categories & PAGE_IS_GUARD)
@@ -208,7 +397,13 @@ static int classify(struct scan_worker *w)
 	u64 addr = e->start;
 
 	w->nr = w->visits = 0;
-	if (!w->pmc.regs) {
+	if (w->saved) {
+		const struct early_block *b = w->saved;
+
+		if (classify_regions(w, early.cache->regions + b->first, b->nr, addr, e->end))
+			return -1;
+		w->counts.reused += (e->end - addr) / PAGE_SIZE;
+	} else if (!w->pmc.regs) {
 		if (classify_pread(w))
 			return -1;
 	} else {
@@ -243,7 +438,14 @@ static void *scan_loop(void *arg)
 			pthread_cond_wait(&w->changed, &w->lock);
 		if (w->state == STOP)
 			break;
-		if (!w->error)
+		if (w->state == PRESCAN) {
+			pthread_mutex_unlock(&w->lock);
+			early.cpu = w->cpu;
+			early.begin = dc_scan_now();
+			prescan(w);
+			early.end = dc_scan_now();
+			pthread_mutex_lock(&w->lock);
+		} else if (!w->error)
 			w->error = classify(w);
 		w->state = IDLE;
 		pthread_cond_signal(&w->changed);
@@ -291,41 +493,116 @@ out:
 	return -1;
 }
 
-static int start_pool(struct dc_scan **out, struct pstree_item *item, const struct list_head *head)
+static int start_pool(struct dc_scan **out, struct pstree_item *item, const struct list_head *head, bool ahead)
 {
-	unsigned int n = dc_scan_stats.workers;
+	unsigned int i, n = dc_scan_stats.workers;
 	struct dc_scan *pool;
 	sigset_t all, old;
 	int ret;
 
-	pool = calloc(1, sizeof(*pool) + n * sizeof(struct scan_worker));
-	if (!pool)
-		return -1;
-	*out = pool;
+	pool = *out;
+	if (!pool) {
+		pool = calloc(1, sizeof(*pool) + n * sizeof(struct scan_worker));
+		if (!pool)
+			return -1;
+		pool->count = n;
+		*out = pool;
+		dc_scan_stats.pools++;
+	}
 	/* Keep dump signals on the control thread. Open proc descriptors here,
 	 * never in the workers, since the proc directory cache is global. */
 	sigfillset(&all);
 	if (pthread_sigmask(SIG_BLOCK, &all, &old))
 		return -1;
-	while (pool->count < n) {
-		unsigned int i = pool->count;
+	for (i = ahead ? 1 : 0; i < n; i++) {
+		struct scan_worker *w = &pool->worker[i];
 
-		if (start_worker(&pool->worker[i], item, head, slots[i].pin))
+		if (w->started)
+			continue;
+		w->state = ahead ? PRESCAN : IDLE;
+		if (start_worker(w, item, head, slots[i].pin))
 			break;
-		pool->count++;
+		w->started = true;
+		dc_scan_stats.started++;
 	}
 	ret = pthread_sigmask(SIG_SETMASK, &old, NULL);
-	if (ret || pool->count != n)
+	if (ret || i != n)
 		return -1;
-	dc_scan_stats.pools++;
-	dc_scan_stats.started += n;
 	return 0;
 }
 
-static void submit(struct scan_worker *w, VmaEntry *e, bool parent, u64 start, u64 end)
+/* Start just the second worker here. Worker zero can share the smaps CPU
+ * only after the prefetch thread has finished. Both later serve D2. */
+int dc_scan_early_start(struct pstree_item *item)
+{
+	static LIST_HEAD(empty);
+	struct cr_img *img;
+	int fd, ret;
+
+	if (!opts.img_parent) {
+		early.reason = "no_parent";
+		return 0;
+	}
+	if (!dc_scan_stats.fixed_edges || dc_scan_stats.workers != 2 ||
+	    !kdat.has_pagemap_scan || (root_ns_mask & CLONE_NEWPID) ||
+	    (kdat.has_rseq && !kdat.has_ptrace_get_rseq_conf) || !item || item->pid->state == TASK_DEAD)
+		return 0;
+	early.reason = "no_hint";
+	if (open_parent(get_service_fd(IMG_FD_OFF), &fd) || fd < 0)
+		return 0;
+	img = open_image_at(fd, CR_FD_MM, O_RSTR | O_FORCE_LOCAL, item->pid->real);
+	close(fd);
+	if (!img)
+		return 0;
+	ret = pb_read_one_eof(img, &early.mm, PB_MM);
+	close_image(img);
+	if (ret <= 0 || !early.mm->n_vmas)
+		return 0;
+	early.reason = "no_space";
+	early.cache = malloc(sizeof(*early.cache));
+	if (!early.cache)
+		return 0;
+	early.reason = "scanned";
+	early.item = item;
+	return start_pool(&early.pool, item, &empty, true);
+}
+
+/* Stop at a block boundary before parasite injection can alter the mm.
+ * Acquiring the same mutex also publishes the immutable cache to D2. */
+void dc_scan_early_stop(void)
+{
+	struct scan_worker *w;
+
+	if (!early.pool || !early.pool->worker[1].started)
+		return;
+	w = &early.pool->worker[1];
+	pthread_mutex_lock(&w->lock);
+	early.cancel = true;
+	while (w->state == PRESCAN)
+		pthread_cond_wait(&w->changed, &w->lock);
+	pthread_mutex_unlock(&w->lock);
+}
+
+int dc_scan_early_cleanup(void)
+{
+	dc_scan_early_stop();
+	if (dc_scan_close(early.pool))
+		return -1;
+	early.pool = NULL;
+	free(early.cache);
+	early.cache = NULL;
+	if (early.mm)
+		mm_entry__free_unpacked(early.mm, NULL);
+	early.mm = NULL;
+	early.item = NULL;
+	return 0;
+}
+
+static void submit(struct scan_worker *w, struct vma_area *vma, bool parent, u64 start, u64 end)
 {
 	pthread_mutex_lock(&w->lock);
-	w->entry = *e;
+	w->saved = lookup(w->item, vma, parent, start, end);
+	w->entry = *vma->e;
 	w->entry.start = start;
 	w->entry.end = end;
 	w->parent = parent;
@@ -342,8 +619,11 @@ static int emit(struct scan_worker *w, struct dc_image *im)
 	while (w->state == SCANNING)
 		pthread_cond_wait(&w->changed, &w->lock);
 	pthread_mutex_unlock(&w->lock);
-	if (w->error)
+	if (w->error) {
+		pr_err("scan error CPU %d block %lx-%lx runs %u saved %d\n", w->cpu,
+		       (long)w->entry.start, (long)w->entry.end, w->nr, !!w->saved);
 		return -1;
+	}
 	cnt_add(CNT_PAGES_SCANNED, w->visits);
 	dc_switch(DC_PLAN);
 	for (i = 0; i < w->nr; i++) {
@@ -364,13 +644,18 @@ int dc_scan_vma(struct dc_scan **pool, struct pstree_item *item, struct vma_area
 	u64 start = e->start, chunk_pages;
 	unsigned int pending = 0;
 
-	if (!*pool && start_pool(pool, item, head))
-		return -1;
+	if (!*pool) {
+		if (early.item == item) {
+			*pool = early.pool;
+			early.pool = NULL;
+		}
+		if (start_pool(pool, item, head, false))
+			return -1;
+	}
 	p = *pool;
 	/* Share medium mappings across the pool. For large mappings amortize
 	 * pagemap reads and worker wakeups over the full block capacity. */
-	chunk_pages = DIV_ROUND_UP(vma_area_len(vma) / PAGE_SIZE, p->count);
-	chunk_pages = min(chunk_pages, (u64)SCAN_PAGES);
+	chunk_pages = block_pages(e, p->count);
 	/* Retire blocks in address order, independently of completion order.
 	 * Drain the VMA before returning to the serial path for special mappings. */
 	while (start < e->end || pending) {
@@ -378,7 +663,7 @@ int dc_scan_vma(struct dc_scan **pool, struct pstree_item *item, struct vma_area
 			unsigned int i = (p->next + pending) % p->count;
 			u64 end = min((u64)e->end, start + chunk_pages * PAGE_SIZE);
 
-			submit(&p->worker[i], e, parent, start, end);
+			submit(&p->worker[i], vma, parent, start, end);
 			start = end;
 			pending++;
 		}
@@ -402,6 +687,7 @@ static void add_counts(struct dc_scan_counts *dst, const struct dc_scan_counts *
 	dst->range_pages += src->range_pages;
 	dst->regions += src->regions;
 	dst->pread_pages += src->pread_pages;
+	dst->reused += src->reused;
 }
 
 int dc_scan_close(struct dc_scan *p)
@@ -415,6 +701,8 @@ int dc_scan_close(struct dc_scan *p)
 	for (i = 0; i < p->count; i++) {
 		struct scan_worker *w = &p->worker[i];
 
+		if (!w->started)
+			continue;
 		pthread_mutex_lock(&w->lock);
 		w->state = STOP;
 		pthread_cond_signal(&w->changed);
@@ -423,6 +711,8 @@ int dc_scan_close(struct dc_scan *p)
 	for (i = 0; i < p->count; i++) {
 		struct scan_worker *w = &p->worker[i];
 
+		if (!w->started)
+			continue;
 		if (pthread_join(w->thread, NULL)) {
 			pr_err("Cannot join scan worker %u\n", i);
 			joined = false;
@@ -452,6 +742,15 @@ void dc_scan_report(void)
 {
 	unsigned int i;
 
+	if (dc_scan_stats.fixed_edges)
+		pr_msg("DSA_SCAN_EARLY early_cpu=%d early_begin=%llu early_end=%llu covered=%llu reused=%llu "
+		       "rescan=%llu early_regions=%u early_blocks=%u full=%d stopped=%d early_error=%d "
+		       "unmatched=%llu unsafe=%llu reason=%s "
+		       "read_begin=%llu read_end=%llu net_begin=%llu net_end=%llu\n",
+		       early.cpu, early.begin, early.end, early.covered, dc_scan_stats.total.reused,
+		       dc_scan_stats.total.pages - dc_scan_stats.total.reused, early.regions, early.blocks,
+		       early.full, early.stopped, early.failed, early.changed, early.unsafe, early.reason,
+		       dc_scan_stats.read_begin, dc_scan_stats.read_end, dc_scan_stats.net_begin, dc_scan_stats.net_end);
 	if (!dc_scan_stats.pools)
 		return;
 	for (i = 0; i < dc_scan_stats.workers; i++) {

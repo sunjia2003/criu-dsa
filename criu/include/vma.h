@@ -46,6 +46,7 @@ struct vma_area {
 			 * and the vmst points to the head's stat buf.
 			 */
 			bool file_borrowed;
+			bool scan_stable; /* VmFlags seen without a remap or userfaultfd marker */
 			struct stat *vmst;
 			int mnt_id;
 		};

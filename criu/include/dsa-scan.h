@@ -10,7 +10,7 @@ struct dc_scan;
 
 struct dc_scan_counts {
 	unsigned long long blocks, pages, present, parent, runs;
-	unsigned long long range_pages, regions, pread_pages;
+	unsigned long long range_pages, regions, pread_pages, reused;
 };
 
 struct dc_scan_stats {
@@ -18,6 +18,7 @@ struct dc_scan_stats {
 	unsigned long long serial_pages;
 	bool fixed_edges;
 	u64 entry, ready, submit;
+	unsigned long long read_begin, read_end, net_begin, net_end;
 	struct dc_scan_counts total;
 };
 
@@ -29,5 +30,8 @@ int dc_scan_vma(struct dc_scan **pool, struct pstree_item *item, struct vma_area
 		const struct list_head *head, bool parent, struct dc_image *im);
 int dc_scan_close(struct dc_scan *pool);
 void dc_scan_report(void);
+int dc_scan_early_start(struct pstree_item *item);
+void dc_scan_early_stop(void);
+int dc_scan_early_cleanup(void);
 
 #endif
