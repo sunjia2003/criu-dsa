@@ -16,6 +16,8 @@ void print_on_level(unsigned int level, const char *format, ...)
 static struct page_region input[128];
 static unsigned int fills;
 static bool trailing_region;
+static enum { NORMAL, INTERRUPT, READ_ERROR, NO_PROGRESS, OVERRUN, UNALIGNED } injection;
+static pthread_barrier_t second_block;
 
 int pmc_fill(pmc_t *pmc, u64 start, u64 end)
 {
@@ -23,6 +25,26 @@ int pmc_fill(pmc_t *pmc, u64 start, u64 end)
 
 	pmc->start = start;
 	pmc->end = min(end, start + 7 * PAGE_SIZE);
+	/* Stop after one complete block and a short walk in the second. */
+	if (injection && start == (257 + 7) * PAGE_SIZE) {
+		if (injection == INTERRUPT) {
+			struct scan_worker *worker = &early.pool->worker[1];
+
+			pthread_barrier_wait(&second_block);
+			pthread_mutex_lock(&worker->lock);
+			while (!early.cancel) {
+				pthread_mutex_unlock(&worker->lock);
+				sched_yield();
+				pthread_mutex_lock(&worker->lock);
+			}
+			pthread_mutex_unlock(&worker->lock);
+		} else if (injection == READ_ERROR) {
+			return -1;
+		} else {
+			pmc->end = injection == NO_PROGRESS ? start : injection == OVERRUN ? end + PAGE_SIZE : start + 1;
+			return 0;
+		}
+	}
 	pmc->regs_idx = pmc->regs_len = 0;
 	for (i = 0; i < ARRAY_SIZE(input); i++)
 		if (input[i].start < pmc->end && input[i].end > start) {
@@ -71,9 +93,29 @@ u64 dc_scan_now(void)
 	return ++ticks;
 }
 
+/* The partial block contains dirty pages. Losing even one must fail. */
+static void check_partial(struct scan_worker *w, struct vma_area *vma, u64 mid)
+{
+	VmaEntry all = w->entry;
+	unsigned int before = fills;
+
+	assert(early.blocks == 1 && early.covered == 256 && early.regions > early.cache->blocks[0].nr);
+	early.next = 0;
+	w->counts = (struct dc_scan_counts){};
+	w->saved = lookup(w->item, vma, true, all.start, mid);
+	w->entry.end = mid;
+	assert(w->saved && !classify(w) && fills == before && w->counts.reused == 256);
+	w->entry = all;
+	w->saved = lookup(w->item, vma, true, mid, all.end);
+	w->entry.start = mid;
+	assert(!w->saved && !classify(w) && fills > before && w->counts.reused == 256);
+	assert(w->counts.parent == 1 && w->counts.present == 511 && w->counts.pages == 512);
+	w->entry = all;
+}
+
 /* Cancel from the host both before the worker enters its loop and while
  * it may be sampling. No consumption or teardown before the IDLE fence. */
-static void check_stop(struct scan_worker *w)
+static void check_stop(struct scan_worker *w, struct vma_area *vma, u64 mid)
 {
 	struct dc_scan *p = calloc(1, sizeof(*p) + 2 * sizeof(*w));
 	struct scan_worker *other;
@@ -86,11 +128,15 @@ static void check_stop(struct scan_worker *w)
 	other->started = true;
 	assert(!pthread_mutex_init(&other->lock, NULL));
 	assert(!pthread_cond_init(&other->changed, NULL));
+	assert(!pthread_barrier_init(&second_block, NULL, 2));
 	for (i = 0; i < 32; i++) {
 		early.cancel = early.stopped = false;
 		early.blocks = early.regions = early.covered = 0;
+		injection = i == 0 ? INTERRUPT : NORMAL;
 		other->state = PRESCAN;
 		assert(!pthread_create(&other->thread, NULL, scan_loop, other));
+		if (i == 0)
+			pthread_barrier_wait(&second_block);
 		if (i % 2)
 			usleep(50);
 		dc_scan_early_stop();
@@ -100,7 +146,13 @@ static void check_stop(struct scan_worker *w)
 		pthread_cond_signal(&other->changed);
 		pthread_mutex_unlock(&other->lock);
 		assert(!pthread_join(other->thread, NULL));
+		if (i == 0) {
+			assert(early.stopped && !early.failed);
+			injection = NORMAL;
+			check_partial(w, vma, mid);
+		}
 	}
+	pthread_barrier_destroy(&second_block);
 	pthread_cond_destroy(&other->changed);
 	pthread_mutex_destroy(&other->lock);
 	early.pool = NULL;
@@ -119,7 +171,7 @@ static void check_early(struct scan_worker *w)
 	MmEntry mm = { .n_vmas = 1, .vmas = hints };
 	struct vma_area vma = { .e = &w->entry, .scan_stable = true };
 	const struct early_block *b;
-	unsigned int old_fills;
+	unsigned int old_fills, fault;
 	u64 lo = PAGE_SIZE, mid = 257 * PAGE_SIZE, hi = 513 * PAGE_SIZE;
 
 	item->pid = &pid;
@@ -188,7 +240,19 @@ static void check_early(struct scan_worker *w)
 	early.full = false;
 	prescan(w);
 	assert(early.stopped && !early.covered && !early.blocks);
-	check_stop(w);
+	input[2] = (struct page_region){ mid, hi, PAGE_IS_PRESENT | PAGE_IS_SOFT_DIRTY };
+	early.cancel = early.stopped = false;
+	for (fault = READ_ERROR; fault <= UNALIGNED; fault++) {
+		injection = fault;
+		early.blocks = early.regions = early.covered = 0;
+		prescan(w);
+		assert(early.failed && !early.stopped && !early.full);
+		early.failed = false;
+		injection = NORMAL;
+		check_partial(w, &vma, mid);
+	}
+	check_stop(w, &vma, mid);
+	puts("32 worker stops including a partial block, read failure and 3 invalid walk ends passed");
 	free(early.cache);
 	puts("Prescan consumption, empty coverage, invalidation, capacity and cancellation passed");
 }
