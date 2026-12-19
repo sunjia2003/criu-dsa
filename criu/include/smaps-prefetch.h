@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <sys/types.h>
 
 struct smaps_stats {
@@ -16,8 +17,8 @@ extern struct smaps_stats smaps_stats;
 int smaps_prefetch_configure(bool copying);
 int smaps_prefetch_start(void);
 void smaps_prefetch_network_done(void);
-/* Transfer the cached input to the parser. A NULL input selects the ordinary reader. */
-int smaps_prefetch_take(pid_t pid, char **text);
+/* Both outputs NULL selects the ordinary reader. The parser owns the returned text or stream. */
+int smaps_prefetch_take(pid_t pid, char **text, FILE **stream);
 int smaps_prefetch_cleanup(void);
 
 #endif

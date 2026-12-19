@@ -1,4 +1,5 @@
 #include <sched.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <linux/netlink.h>
@@ -11,6 +12,7 @@
 #include <netinet/in.h>
 
 #include "int.h"
+#include "bc.h"
 #include "bitops.h"
 #include "libnetlink.h"
 #include "sockets.h"
@@ -799,11 +801,45 @@ static int inet_receive_one(struct nlmsghdr *h, struct ns_id *ns, void *arg)
 	return inet_collect_one(h, i->sdiag_family, type, ns);
 }
 
+struct diag_receiver {
+	int (*receive)(struct nlmsghdr *, struct ns_id *, void *);
+	int (*error)(int, struct ns_id *, void *);
+	void *arg;
+	bool terminal_error;
+};
+
+static int diag_receive(struct nlmsghdr *h, struct ns_id *ns, void *arg)
+{
+	struct diag_receiver *r = arg;
+
+	bc.net_bytes += h->nlmsg_len;
+	return r->receive(h, ns, r->arg);
+}
+
+static int diag_error(int err, struct ns_id *ns, void *arg)
+{
+	struct diag_receiver *r = arg;
+
+	r->terminal_error = true;
+	return r->error(err, ns, r->arg);
+}
+
 static int do_collect_req(int nl, struct sock_diag_req *req, int size,
 			  int (*receive_callback)(struct nlmsghdr *h, struct ns_id *ns, void *),
 			  int (*error_callback)(int err, struct ns_id *ns, void *), struct ns_id *ns, void *arg)
 {
-	int tmp = do_rtnl_req(nl, req, size, receive_callback, error_callback, ns, arg);
+	int tmp;
+
+	if (bc_enabled()) {
+		struct diag_receiver r = { .receive = receive_callback, .error = error_callback, .arg = arg };
+
+		bc.net_requests++;
+		tmp = do_rtnl_req(nl, req, size, diag_receive, diag_error, ns, &r);
+		if (!tmp || r.terminal_error)
+			bc.net_done++;
+	} else {
+		tmp = do_rtnl_req(nl, req, size, receive_callback, error_callback, ns, arg);
+	}
 	if (tmp == 0)
 		set_collect_bit(req->r.n.sdiag_family, req->r.n.sdiag_protocol);
 	return tmp;
@@ -884,6 +920,11 @@ int collect_sockets(struct ns_id *ns)
 	req.r.u.sdiag_family = AF_UNIX;
 	req.r.u.udiag_states = -1; /* All */
 	req.r.u.udiag_show = UDIAG_SHOW_NAME | UDIAG_SHOW_VFS | UDIAG_SHOW_PEER | UDIAG_SHOW_ICONS | UDIAG_SHOW_RQLEN;
+	if (bc_enabled()) {
+		bc.net_tid = syscall(SYS_gettid);
+		bc.net_cpu = sched_getcpu();
+		bc.net_begin = bc_now();
+	}
 	tmp = do_collect_req(nl, &req, sizeof(req), unix_receive_one, collect_err, ns, &req.r.u);
 	if (tmp)
 		err = tmp;
@@ -991,6 +1032,10 @@ int collect_sockets(struct ns_id *ns)
 	req.r.n.sdiag_protocol = NDIAG_PROTO_ALL;
 	req.r.n.ndiag_show = NDIAG_SHOW_GROUPS;
 	tmp = do_collect_req(nl, &req, sizeof(req), netlink_receive_one, collect_err, ns, &req.r.n);
+	if (bc_enabled()) {
+		bc.net_end = bc_now();
+		bc.net_complete = bc.net_done == bc.net_requests;
+	}
 	if (tmp)
 		err = tmp;
 

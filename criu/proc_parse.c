@@ -44,6 +44,7 @@
 #include "hugetlb.h"
 #include "pidfd.h"
 #include "smaps-prefetch.h"
+#include "bc.h"
 
 #include "protobuf.h"
 #include "images/fdinfo.pb-c.h"
@@ -827,13 +828,16 @@ int parse_smaps(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap_t du
 	DIR *map_files_dir = NULL;
 	struct bfd f;
 	char *prefetched, *next;
+	FILE *stream;
+	char *line = NULL;
+	size_t capacity = 0;
 
 	vm_area_list_init(vma_area_list);
 
-	if (smaps_prefetch_take(pid, &prefetched))
+	if (smaps_prefetch_take(pid, &prefetched, &stream))
 		goto err_n;
 	next = prefetched;
-	if (!prefetched) {
+	if (!prefetched && !stream) {
 		f.fd = open_proc(pid, "smaps");
 		if (f.fd < 0 || bfdopenr(&f))
 			goto err_n;
@@ -848,7 +852,15 @@ int parse_smaps(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap_t du
 		bool eof;
 		char *str;
 
-		if (prefetched)
+		if (stream) {
+			ssize_t n = getline(&line, &capacity, stream);
+
+			if (ferror(stream) || (n < 0 && !feof(stream)))
+				goto err;
+			if (n > 0 && line[n - 1] == '\n')
+				line[n - 1] = '\0';
+			str = n < 0 ? NULL : line;
+		} else if (prefetched)
 			str = next && *next ? strsep(&next, "\n") : NULL;
 		else
 			str = breadline(&f);
@@ -865,6 +877,8 @@ int parse_smaps(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap_t du
 				continue;
 		}
 
+		if (stream && vma_area && !bc.consume)
+			bc.consume = bc_now();
 		if (vma_area && vma_area_is(vma_area, VMA_AREA_VVAR) &&
 		    prev_vma_area && vma_area_is(prev_vma_area, VMA_AREA_VVAR)) {
 			if (prev_vma_area->e->end != vma_area->e->start) {
@@ -937,7 +951,12 @@ int parse_smaps(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap_t du
 	ret = 0;
 
 err:
-	if (prefetched)
+	if (stream) {
+		free(line);
+		fclose(stream);
+		if (smaps_prefetch_cleanup())
+			ret = -1;
+	} else if (prefetched)
 		free(prefetched);
 	else
 		bclose(&f);

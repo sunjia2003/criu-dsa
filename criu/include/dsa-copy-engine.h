@@ -23,15 +23,20 @@ struct dc_window {
 	struct dsa_completion_record group[DC_WINDOW / 2] __attribute__((aligned(32)));
 };
 
-static inline int dc_expired(u64 start, u32 *spins)
+static inline int dc_expired(u64 *start, u32 *spins)
 {
 	asm volatile("pause" ::: "memory");
 	if (++*spins % 4096)
 		return 0;
-	return !start || dc_now() - start >= DC_TIMEOUT_NS;
+	/* With probes off, arm the safety deadline only on actual contention. */
+	if (!*start) {
+		*start = dc_now();
+		return !*start;
+	}
+	return dc_now() - *start >= DC_TIMEOUT_NS;
 }
 
-static int dc_wait(struct dsa_completion_record *cr, u64 start)
+static int dc_wait(struct dsa_completion_record *cr, u64 *start)
 {
 	u32 spins = 0;
 	unsigned char status;
@@ -143,7 +148,7 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 	/* Match the full system's first-touch policy for full capture.
 	 * Shared mappings newly mapped in the host also need source PTEs. */
 	if (a->prefault) {
-		u64 begin = dc_now(), end;
+		u64 begin = a->skip_timing ? 0 : dc_now();
 		u32 i;
 
 		for (i = 0; i < a->count; i++) {
@@ -156,16 +161,19 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 			for (k = 0; k < tasks[i].copy_len; k += 4096)
 				(void)src[k];
 		}
-		end = dc_now();
-		if (!begin || end < begin)
-			return -1;
-		r->prefault_ns = end - begin;
+		if (!a->skip_timing) {
+			u64 end = dc_now();
+
+			if (!begin || end < begin)
+				return -1;
+			r->prefault_ns = end - begin;
+		}
 	}
 	if (a->cpu)
 		return dc_copy_cpu(a, arena, tasks);
 	while (pos < a->count || pending) {
 		u32 n = pending, groups = 0, i, accepted;
-		u64 begin = dc_now(), submit, wait, end;
+		u64 begin = a->skip_timing ? 0 : dc_now(), submit, wait;
 		int failed = 0;
 
 		/* Finish this window's faulted moves before starting another. */
@@ -202,7 +210,7 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 		}
 		/* Publish the entire window before the first doorbell. */
 		asm volatile("sfence" ::: "memory");
-		submit = dc_now();
+		submit = a->skip_timing ? 0 : dc_now();
 		for (i = 0; i < n;) {
 			struct dsa_hw_desc *wd = c->batch && n - i > 1 ?
 							 &w->outer[i / c->batch_max] :
@@ -211,7 +219,7 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 
 			while (dc_enqueue(portals[a->cursor], wd)) {
 				r->retries++;
-				if (dc_expired(submit, &spins)) {
+				if (dc_expired(&submit, &spins)) {
 					failed = 1;
 					goto drain;
 				}
@@ -221,7 +229,7 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 			i += wd->opcode == DSA_OPCODE_BATCH ? wd->desc_count : 1;
 		}
 drain:
-		wait = dc_now();
+		wait = a->skip_timing ? 0 : dc_now();
 		accepted = i;
 		r->fault_resubmits += pending;
 		pending = 0;
@@ -235,7 +243,7 @@ drain:
 				u32 group = i / c->batch_max;
 
 				count = w->outer[group].desc_count;
-				outer = dc_wait(&w->group[group], wait);
+				outer = dc_wait(&w->group[group], &wait);
 				if ((outer != DSA_COMP_SUCCESS && outer != DSA_COMP_BATCH_FAIL) ||
 				    w->group[group].descs_completed != count) {
 					r->status = w->group[group].status;
@@ -245,7 +253,7 @@ drain:
 				}
 			}
 			for (; i < first + count; i++) {
-				int code = dc_wait(&w->done[i], wait);
+				int code = dc_wait(&w->done[i], &wait);
 
 				if (code == DSA_COMP_SUCCESS) {
 					r->bytes += w->copy[i].xfer_size;
@@ -260,14 +268,19 @@ drain:
 			if (count > 1 && (outer == DSA_COMP_BATCH_FAIL) != (pending != before))
 				failed = 1;
 		}
-		end = dc_now();
-		if (failed || !begin || submit < begin || wait < submit || end < wait)
+		if (failed)
 			return -1;
 		r->copies += n;
 		r->batches += groups;
-		r->build_ns += submit - begin;
-		r->submit_ns += wait - submit;
-		r->wait_ns += end - wait;
+		if (!a->skip_timing) {
+			u64 end = dc_now();
+
+			if (!begin || submit < begin || wait < submit || end < wait)
+				return -1;
+			r->build_ns += submit - begin;
+			r->submit_ns += wait - submit;
+			r->wait_ns += end - wait;
+		}
 	}
 	r->completed = pos;
 	return produced == a->length && r->bytes == produced ? 0 : -1;

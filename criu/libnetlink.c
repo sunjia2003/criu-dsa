@@ -20,6 +20,8 @@ static int nlmsg_receive(char *buf, int len, int (*cb)(struct nlmsghdr *, struct
 			continue;
 		if (hdr->nlmsg_type == NLMSG_DONE) {
 			int *length = (int *)NLMSG_DATA(hdr);
+			if (hdr->nlmsg_len < NLMSG_LENGTH(sizeof(*length)))
+				return -EMSGSIZE;
 			if (*length < 0)
 				return err_cb(*length, ns, arg);
 			return 0;
@@ -106,7 +108,7 @@ int do_rtnl_req(int nl, void *req, int size, int (*receive_callback)(struct nlms
 			}
 		}
 		if (err == 0)
-			break;
+			return -EPIPE; /* No DONE or ERROR received. */
 
 		if (msg.msg_flags & MSG_TRUNC) {
 			pr_err("Message truncated\n");

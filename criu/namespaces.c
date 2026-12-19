@@ -29,6 +29,9 @@
 #include "fdstore.h"
 #include "kerndat.h"
 #include "smaps-prefetch.h"
+#include "bc.h"
+#include "plugin.h"
+#include <sys/syscall.h>
 #include "util-caps.h"
 #include "filesystems.h"
 
@@ -1684,6 +1687,32 @@ int restore_userns_binfmt_misc(struct pstree_item *item)
 	return ret ? -1 : 0;
 }
 
+/* Only the ordinary single-address-space dump has a local join point.
+ * Choose the legacy path before handing any state to the reader. */
+static void bc_start(void)
+{
+	struct ns_id *ns;
+
+	if (!bc.requested)
+		return;
+	if (!root_item || root_item->pid->state == TASK_DEAD || pstree_item_next(root_item))
+		bc.fallback = "tree";
+	else if (!list_empty(&cr_plugin_ctl.head))
+		bc.fallback = "plugin";
+	else if (root_ns_mask & CLONE_NEWNET)
+		bc.fallback = "netns";
+	for (ns = ns_ids; ns; ns = ns->next)
+		if (ns->nd == &net_ns_desc && ns->type != NS_CRIU)
+			bc.fallback = "netns";
+	if (bc.fallback)
+		return;
+
+	bc.active = true;
+	bc.main_cpu = sched_getcpu();
+	bc.main_tid = syscall(SYS_gettid);
+	bc.preload = bc_now();
+}
+
 int collect_namespaces(bool for_dump)
 {
 	int ret;
@@ -1696,8 +1725,11 @@ int collect_namespaces(bool for_dump)
 	if (ret < 0)
 		return ret;
 
-	if (for_dump && smaps_prefetch_start())
-		return -1;
+	if (for_dump) {
+		bc_start();
+		if (smaps_prefetch_start())
+			return -1;
+	}
 	ret = collect_net_namespaces(for_dump);
 	smaps_prefetch_network_done();
 	if (ret < 0)

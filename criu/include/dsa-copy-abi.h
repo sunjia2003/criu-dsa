@@ -37,7 +37,7 @@ struct dc_result {
  * except task source addresses, interpreted only in their owning mm. */
 struct dc_rpc {
 	struct dc_config cfg;
-	u32 cursor, first, count, offset, length, prefault, cpu;
+	u32 cursor, first, count, offset, length, prefault, cpu, skip_timing;
 	struct dc_result result;
 };
 #endif

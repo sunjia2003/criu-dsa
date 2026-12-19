@@ -45,6 +45,7 @@
 #include "image.h"
 #include "proc_parse.h"
 #include "smaps-prefetch.h"
+#include "bc.h"
 #include "parasite.h"
 #include "parasite-syscall.h"
 #include "compel/ptrace.h"
@@ -1412,6 +1413,35 @@ err_cure:
 	goto err_free;
 }
 
+/* Only enumerate numbers here. FD dumping and parasite argument sizing
+ * must still see the completed VMA list. */
+static int collect_task_inputs(struct pstree_item *item, struct parasite_drain_fd **fds,
+			       struct proc_posix_timers_stat *timers)
+{
+	pid_t pid = item->pid->real;
+	int ret;
+
+	if (!shared_fdtable(item)) {
+		*fds = xmalloc(sizeof(**fds));
+		if (!*fds)
+			return -1;
+
+		ret = collect_fds(pid, fds);
+		if (ret) {
+			pr_err("Collect fds (pid: %d) failed with %d\n", pid, ret);
+			return -1;
+		}
+	}
+
+	ret = parse_posix_timers(pid, timers);
+	if (ret < 0) {
+		pr_err("Can't read posix timers file (pid: %d)\n", pid);
+		return -1;
+	}
+
+	return 0;
+}
+
 static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 {
 	pid_t pid = item->pid->real;
@@ -1424,6 +1454,7 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 	struct proc_posix_timers_stat proc_args;
 	struct mem_dump_ctl mdc;
 
+	INIT_LIST_HEAD(&proc_args.timers);
 	vm_area_list_init(&vmas);
 
 	pr_info("========================================\n");
@@ -1441,6 +1472,9 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 	if (ret < 0)
 		goto err;
 
+	if (bc_enabled() && collect_task_inputs(item, &dfds, &proc_args))
+		goto err;
+
 	dc_switch(DC_VMA);
 	ret = collect_mappings(pid, &vmas, dump_filemap);
 	dc_switch(DC_CONTEXT);
@@ -1449,26 +1483,10 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 		goto err;
 	}
 
-	if (!shared_fdtable(item)) {
-		dfds = xmalloc(sizeof(*dfds));
-		if (!dfds)
-			goto err;
-
-		ret = collect_fds(pid, &dfds);
-		if (ret) {
-			pr_err("Collect fds (pid: %d) failed with %d\n", pid, ret);
-			goto err;
-		}
-
-		parasite_ensure_args_size(drain_fds_size(dfds));
-	}
-
-	ret = parse_posix_timers(pid, &proc_args);
-	if (ret < 0) {
-		pr_err("Can't read posix timers file (pid: %d)\n", pid);
+	if (!bc_enabled() && collect_task_inputs(item, &dfds, &proc_args))
 		goto err;
-	}
-
+	if (dfds)
+		parasite_ensure_args_size(drain_fds_size(dfds));
 	parasite_ensure_args_size(posix_timers_dump_size(proc_args.timer_n));
 
 	ret = dump_task_signals(pid, item);
@@ -1483,6 +1501,14 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 		goto err;
 	}
 
+	if (bc_enabled()) {
+		if (!bc.read_end || !bc.consume || bc.batches != bc.consumed ||
+		    smaps_stats.used != 1 || smaps_stats.bytes != bc.bytes || !bc.net_complete) {
+			pr_err("Incomplete BC collection before parasite injection\n");
+			goto err;
+		}
+		bc.inject = bc_now();
+	}
 	parasite_ctl = parasite_infect_seized(pid, item, &vmas);
 	if (!parasite_ctl) {
 		pr_err("Can't infect (pid: %d) with parasite\n", pid);
@@ -1567,6 +1593,8 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 	mdc.parent_ie = parent_ie;
 
 	dc_switch(DC_FROZEN_OTHER);
+	if (bc_enabled())
+		bc.pages = bc_now();
 	ret = parasite_dump_pages_seized(item, &vmas, &mdc, parasite_ctl);
 	dc_switch(DC_CONTEXT);
 	if (ret)
@@ -1644,6 +1672,7 @@ err:
 	close_cr_imgset(&cr_imgset);
 	close_pid_proc();
 	free_mappings(&vmas);
+	free_posix_timers(&proc_args);
 	xfree(dfds);
 	return exit_code;
 

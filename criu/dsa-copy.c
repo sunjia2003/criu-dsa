@@ -29,9 +29,11 @@
 #include "log.h"
 #include "dsa-copy.h"
 #include "smaps-prefetch.h"
+#include "bc.h"
 #include "dsa-scan.h"
 
 bool dc_enabled, dc_copying;
+struct bc_events bc;
 
 struct dc_range {
 	u64 address;
@@ -74,6 +76,11 @@ static u64 dc_now(void)
 	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
 
+u64 bc_now(void)
+{
+	return dc_now();
+}
+
 static void account(enum dc_phase next, u64 now)
 {
 	if (now < dc.last)
@@ -85,7 +92,7 @@ static void account(enum dc_phase next, u64 now)
 
 void dc_switch(enum dc_phase next)
 {
-	if (dc_enabled)
+	if (dc_enabled && !bc_enabled())
 		account(next, dc_now());
 }
 
@@ -94,10 +101,8 @@ void dc_check_native(u64 usec)
 	dc.native_us = usec;
 }
 
-void dc_freeze(bool enter)
+u64 dc_freeze(bool enter)
 {
-	if (!dc_enabled)
-		return;
 	if (enter) {
 		dc.frozen = dc_now();
 		account(DC_CONTEXT, dc.frozen);
@@ -105,6 +110,7 @@ void dc_freeze(bool enter)
 		dc.thaw = dc_now();
 		account(DC_FINISH, dc.thaw);
 	}
+	return enter ? dc.frozen : dc.thaw;
 }
 
 #if defined(__x86_64__) && !defined(__ILP32__)
@@ -441,7 +447,15 @@ int dc_begin(pid_t pid)
 {
 	u64 start = dc_now();
 	const char *mode = getenv("CRIU_DSA_COPY"), *batch = getenv("CRIU_DSA_BATCH");
+	const char *parallel = getenv("CRIU_DSA_BC");
 
+	bc = (struct bc_events){ .requested = parallel && !strcmp(parallel, "1") };
+	if (parallel && strcmp(parallel, "0") && !bc.requested)
+		return -1;
+	if (bc.requested && (!mode || strcmp(mode, "1"))) {
+		pr_err("BC requires CRIU_DSA_COPY=1\n");
+		return -1;
+	}
 	if (!mode && !batch)
 		return smaps_prefetch_configure(false) ?: dc_scan_configure(false);
 	if (!mode)
@@ -464,6 +478,10 @@ int dc_begin(pid_t pid)
 	dc.cpu = !strcmp(mode, "cpu");
 	if (smaps_prefetch_configure(dc_copying) || dc_scan_configure(dc_copying))
 		return -1;
+	if (bc.requested && (!smaps_stats.enabled || dc_scan_stats.workers)) {
+		pr_err("BC requires smaps prefetch and serial page scanning\n");
+		return -1;
+	}
 	dc.cfg.batch = batch && *batch == '1';
 	if (dc.cpu && dc.cfg.batch) {
 		pr_err("CPU shared-buffer capture cannot use DSA Batch\n");
@@ -598,6 +616,7 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 				   .data_bytes = dc.next - DC_DATA_OFFSET };
 	*rpc = (struct dc_rpc){ .cfg = dc.cfg,
 				.cpu = dc.cpu,
+				.skip_timing = bc_enabled(),
 				.cursor = dc.cursor,
 				.first = im->first,
 				.prefault = !ctl || !dc.incremental,
@@ -626,18 +645,25 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 		return -1;
 	}
 	if (ret || r->status || r->completed != dc.ntasks - im->first || r->bytes != im->length ||
-	    r->build_ns > elapsed || r->submit_ns > elapsed || r->wait_ns > elapsed ||
-	    inner > elapsed || r->prefault_ns > elapsed - inner) {
+	    (!bc_enabled() && (r->build_ns > elapsed || r->submit_ns > elapsed || r->wait_ns > elapsed ||
+			       inner > elapsed || r->prefault_ns > elapsed - inner))) {
 		pr_err("DSA-Copy failed id=%lu status=%u completed=%u bytes=%llu expected=%u\n", im->id, r->status,
 		       r->completed, (unsigned long long)r->bytes, im->length);
 		return -1;
 	}
-	/* Host shmem is charged to J, private page capture to F. */
-	dc.ns[ctl ? DC_RPC : DC_FROZEN_OTHER] -= inner + r->prefault_ns;
-	dc.result.prefault_ns += r->prefault_ns;
-	dc.ns[DC_BUILD] += r->build_ns;
-	dc.ns[DC_SUBMIT] += r->submit_ns;
-	dc.ns[DC_WAIT] += r->wait_ns;
+	if (rpc->skip_timing != bc_enabled())
+		return -1;
+	if (bc_enabled()) {
+		if (inner || r->prefault_ns)
+			return -1;
+	} else {
+		/* Host shmem is charged to J, private page capture to F. */
+		dc.ns[ctl ? DC_RPC : DC_FROZEN_OTHER] -= inner + r->prefault_ns;
+		dc.result.prefault_ns += r->prefault_ns;
+		dc.ns[DC_BUILD] += r->build_ns;
+		dc.ns[DC_SUBMIT] += r->submit_ns;
+		dc.ns[DC_WAIT] += r->wait_ns;
+	}
 	dc.cursor = rpc->cursor;
 	dc.result.cpu_ns += r->cpu_ns;
 	dc.result.copies += r->copies;
@@ -895,6 +921,32 @@ void dc_abort(void)
 	}
 }
 
+/* Raw events only. No synthetic zero-duration legacy stages. */
+static void report_bc(void)
+{
+	pr_msg("DSA_BC_RESULT threads=%d main_tid=%d main_cpu=%d reader_tid=%d reader_cpu=%d net_tid=%d net_cpu=%d "
+	       "smaps_prefetch=%d smaps_targets=%zu smaps_used=%zu smaps_bytes=%llu consumed_bytes=%llu "
+	       "batches=%u consumed=%u blocked=%u net_requests=%u net_done=%u net_bytes=%llu net_complete=%d "
+	       "host_scan=%d scan_workers=%u scan_started=%u scan_active=%u mode=copy batch=%u incremental=%d "
+	       "fallback=%d wqs=%u window=%u move_max=%u tasks=%u copy_wd=%llu batch_wd=%llu submissions=%llu "
+	       "retries=%llu bytes=%llu parent_bytes=%llu fault_resubmits=%llu prefault=%d native_frozen_us=%llu\n",
+	       BC_THREADS, bc.main_tid, bc.main_cpu, bc.reader_tid, bc.reader_cpu, bc.net_tid, bc.net_cpu,
+	       smaps_stats.enabled, smaps_stats.targets, smaps_stats.used, bc.bytes, smaps_stats.bytes,
+	       bc.batches, bc.consumed, bc.blocked, bc.net_requests, bc.net_done, bc.net_bytes, bc.net_complete,
+	       !!dc_scan_stats.workers, dc_scan_stats.workers, dc_scan_stats.started, dc_scan_stats.active,
+	       dc.cfg.batch, dc.incremental, dc.fallback, dc.cfg.nr_wq, DC_WINDOW, dc.cfg.move_max, dc.ntasks,
+	       (unsigned long long)dc.result.copies, (unsigned long long)dc.result.batches,
+	       (unsigned long long)dc.result.submissions, (unsigned long long)dc.result.retries,
+	       (unsigned long long)dc.written, (unsigned long long)dc.parent_bytes,
+	       (unsigned long long)dc.result.fault_resubmits, !dc.incremental, (unsigned long long)dc.native_us);
+	pr_msg("DSA_BC_EVENTS frozen=%llu preload=%llu read_begin=%llu first_ready=%llu read_end=%llu consume=%llu "
+	       "net_begin=%llu net_end=%llu inject=%llu pages=%llu thaw=%llu\n",
+	       (unsigned long long)dc.frozen, (unsigned long long)bc.preload, (unsigned long long)bc.read_begin,
+	       (unsigned long long)bc.first_ready, (unsigned long long)bc.read_end, (unsigned long long)bc.consume,
+	       (unsigned long long)bc.net_begin, (unsigned long long)bc.net_end, (unsigned long long)bc.inject,
+	       (unsigned long long)bc.pages, (unsigned long long)dc.thaw);
+}
+
 static void report(void)
 {
 	unsigned long long n[DC_NR_PHASES], sum = 0, freeze = dc.thaw - dc.frozen, total = dc.last - dc.start;
@@ -974,8 +1026,15 @@ int dc_finish(int ret)
 	if (dc.state >= 0)
 		close(dc.state);
 	dc_switch(DC_FINISH);
-	if (!ret)
-		report();
+	if (!ret) {
+		if (bc.fallback)
+			pr_msg("DSA_BC_FALLBACK reason=%s\n", bc.fallback);
+		if (bc_enabled())
+			report_bc();
+		else
+			report();
+	}
+	bc.active = false;
 	dc_enabled = dc_copying = false;
 	return ret;
 }

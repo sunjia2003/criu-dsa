@@ -8,6 +8,7 @@
 #include "protobuf.h"
 #include "stats.h"
 #include "dsa-copy.h"
+#include "bc.h"
 #include "util.h"
 #include "image.h"
 #include "images/stats.pb-c.h"
@@ -89,14 +90,31 @@ static struct timing *get_timing(int t)
 	return NULL;
 }
 
+/* The BC timeline and the required native statistics share these edges. */
+static void timing_edge(struct timeval *tv, int t, bool start)
+{
+	u64 ns;
+
+	if (t == TIME_FROZEN && dc_enabled && bc.requested) {
+		ns = dc_freeze(start);
+	} else if (t == TIME_MEMDUMP && bc_enabled()) {
+		ns = start ? bc.pages : bc_now();
+	} else {
+		gettimeofday(tv, NULL);
+		if (t == TIME_FROZEN && dc_enabled)
+			dc_freeze(start);
+		return;
+	}
+	tv->tv_sec = ns / 1000000000ULL;
+	tv->tv_usec = ns % 1000000000ULL / 1000;
+}
+
 void timing_start(int t)
 {
 	struct timing *tm;
 
 	tm = get_timing(t);
-	gettimeofday(&tm->start, NULL);
-	if (t == TIME_FROZEN && dc_enabled)
-		dc_freeze(true);
+	timing_edge(&tm->start, t, true);
 }
 
 void timing_stop(int t)
@@ -109,9 +127,7 @@ void timing_stop(int t)
 		return;
 
 	tm = get_timing(t);
-	gettimeofday(&now, NULL);
-	if (t == TIME_FROZEN && dc_enabled)
-		dc_freeze(false);
+	timing_edge(&now, t, false);
 	timeval_accumulate(&tm->start, &now, &tm->total);
 	if (t == TIME_FROZEN && dc_enabled)
 		dc_check_native((u64)tm->total.tv_sec * USEC_PER_SEC + tm->total.tv_usec);
