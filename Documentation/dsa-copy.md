@@ -90,11 +90,11 @@ export CRIU_DSA_SMAPS_PREFETCH=0 CRIU_DSA_HOST_SCAN=0
 unset CRIU_DSA_SMAPS_PREFETCH_CPU CRIU_DSA_HOST_SCAN_WORKER_CPUS CRIU_DSA_HOST_SCAN_THREADS
 ~~~
 
-普通、可读的匿名私有映射达到 512 页时进入并行扫描。主线程按映射页数除以 worker 数向上取整来分块，每块最多 16,384 页（4 KiB 页下为 64 MiB）。较小的映射和其他不适用的映射沿用串行路径。每个工作线程用独立的 pagemap 缓存识别待复制页和父代页，并合并本块的连续区间。主线程按地址顺序接收结果、跨块合并并分配目标偏移。每个地址空间在首次遇到适用映射时建一个线程池，进入页面拷贝前回收所有线程。没有适用映射时，已启动和实际参与的线程数均为零。
+普通、可读的匿名私有映射达到 512 页时进入并行扫描。主线程按映射页数除以 worker 数向上取整来分块，每块最多 16,384 页（4 KiB 页下为 64 MiB）。较小的映射和其他不适用的映射沿用串行路径。每个工作线程用独立的 pagemap 缓存识别待复制页和父代页，并合并本块的连续区间。主线程按地址顺序接收结果、跨块合并并分配目标偏移。R1 在遇到适用映射时建池。R2 在符合条件的增量检查点先启动第二个扫描线程，读取直接父镜像提示范围内的本轮页表，进入原扫描阶段再复用线程池。
 
-`-v2` 下逐轮输出 `DSA_SCAN_WORKER`，按线程编号汇总各地址空间的处理块数、覆盖页数、复制页、父代页、局部区间数和启动时 CPU。跨池 CPU 不一致时记录 -1。覆盖页数含跳过的空洞。结果行中的 `scan_workers` 是每池请求数，`scan_started` 是各池实际创建总数，`scan_active` 是真正处理过块的线程编号数。`scan_serial_pages` 记录串行扫描的私有页地址范围。没有适用映射时保留请求值，启动数和参与数均为零。
+`-v2` 下逐轮输出 `DSA_SCAN_WORKER`，按线程编号汇总各地址空间的处理块数、覆盖页数、复制页、父代页、局部区间数和启动时 CPU。跨池 CPU 不一致时记录 -1。覆盖页数含跳过的空洞。结果行中的 `scan_workers` 是每池请求数，`scan_started` 是各池实际创建总数，`scan_active` 是真正处理过块的线程编号数。`scan_serial_pages` 记录串行扫描的私有页地址范围。启动线程或预扫覆盖本身都不代表实际复用。
 
-并行时 D 包括建池、扫描、等待和回收，E 只计主线程有序合并。局部任务生成与主线程合并可能重叠，跨配置比较使用 D+E。
+R2 在目标进程树冻结后启动预扫，在注入前停止。预扫只公布完整扫描块。最终映射信息、父镜像和线程状态满足复用条件的块由分类器直接消费，未覆盖或未通过验证的块重新扫描。
 
 ## 增量检查点如何引用父代
 
@@ -122,7 +122,11 @@ CPU Copy 与 DSA Copy 使用相同的源页预触策略。全量时预读待复�
 
 ## 计时核对
 
-成功时输出 DSA_COPY_RESULT 与 DSA_COPY_NS。原生同步对照输出 DSA_NATIVE_NS，保留原生冻结期间的页面写入。统计从 cr_dump_tasks 入口开始，到本轮发布及资源释放完毕、输出计时之前结束。外部调度与 CDP 发布耗时单独记录。
+DSA Copy 开启 Host 扫描时，R1 和 R2 先输出 `DSA_SCAN_EDGES`，再以 `DSA_COPY_RESULT` 结束。R2 还在各线程计数前输出 `DSA_SCAN_EARLY`。汇总脚本分开统计这些格式。固定边界使用单调时钟纳秒值，冻结取 `thaw - frozen`，原 D 入口至任务就绪取 `ready - entry`。首次提交前为 `submit`。复用页数看 `reused`，它和 `rescan` 之和应等于 `scan_pages`。复用页中可以同时有本轮复制页和父代引用页。
+
+`phase_timing=0` 时没有逐阶段计时，`prefault` 记录是否启用预触。不能从该日志推算 A–M、独立预触耗时或总处理时间。实验总处理时间需要实验端的请求和同步发布事件。
+
+以下分段表适用于带完整计时的旧版或关闭固定边界的路径。成功时输出 DSA_COPY_RESULT 与 DSA_COPY_NS。原生同步对照输出 DSA_NATIVE_NS，保留原生冻结期间的页面写入。统计从 cr_dump_tasks 入口开始，到本轮发布及资源释放完毕、输出计时之前结束。外部调度与 CDP 发布耗时单独记录。
 
 | 阶段 | 范围 |
 |---|---|
@@ -149,3 +153,21 @@ cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
     -iquote criu/include test/others/dsa-copy/engine.c -o /tmp/dsa-copy-test
 /tmp/dsa-copy-test
 ~~~
+
+
+## 扫描自测
+
+在 x86-64 上先构建 `make criu`。以下命令在仓库根目录执行，使用合成页表，保留实际分块、线程交接和有序合并。无需 DSA 或大页。
+
+~~~bash
+out=$(mktemp -d)
+for t in scan blocks; do
+  cc -O1 -g -Wall -Werror -D_GNU_SOURCE -DCONFIG_X86_64 -DCONFIG_COMPAT -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE \
+    -iquote include -I compel/include/uapi -iquote criu/include -iquote images -iquote criu/arch/x86/include -iquote . \
+    -I/usr/include/libnl3 -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread -no-pie \
+    test/others/dsa-copy/"$t".c -o "$out/$t" || exit 1
+  timeout 30 "$out/$t" || exit 1
+done
+~~~
+
+`scan` 检查空区间、短扫描、缓存使用和取消。第二块尚未完整读取时中断，验证首块复用、次块补扫及最终页数。`blocks` 核对跨 64 MiB 边界的每页分类和最终复制任务，另以独立的栈指针页号预期检查 lazy 标志。

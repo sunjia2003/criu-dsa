@@ -15,6 +15,12 @@ WORKER_COUNTS = ("blocks", "pages", "present", "parent", "runs")
 SCAN_GROUP = ("host_scan", "scan_workers", "scan_active")
 SCAN_COUNTS = ("scan_pools", "scan_started", "scan_serial_pages") + tuple("scan_" + k for k in WORKER_COUNTS)
 SCAN_FIELDS = SCAN_GROUP + SCAN_COUNTS
+EDGES = ("frozen", "entry", "ready", "submit", "thaw")
+EDGE_COUNTS = ("range_pages", "regions", "pread_pages")
+EARLY_COUNTS = ("covered", "reused", "rescan", "early_regions", "early_blocks", "unmatched", "unsafe",
+                "full", "stopped", "early_error")
+EARLY_FIELDS = EARLY_COUNTS + ("early_cpu", "early_begin", "early_end", "reason",
+                               "read_begin", "read_end", "net_begin", "net_end")
 
 
 def check_scan(row):
@@ -64,12 +70,40 @@ def check_smaps(row):
         raise ValueError("invalid smaps prefetch timing")
 
 
+def check_edges(row):
+    if row["mode"] != "copy" or not row.get("host_scan") or row["phase_timing"] != 0:
+        raise ValueError("invalid fixed scan mode")
+    if not 0 < row["frozen"] <= row["entry"] <= row["ready"] <= row["thaw"] or row["frozen"] == row["thaw"]:
+        raise ValueError("unordered scan timestamps")
+    if bool(row["submit"]) != bool(row["submissions"]) or (
+            row["submit"] and not row["ready"] <= row["submit"] <= row["thaw"]):
+        raise ValueError("invalid first submission")
+    if any(row[k] < 0 for k in EDGE_COUNTS) or row["regions"] > row["range_pages"] or (
+            row["range_pages"] + row["pread_pages"] > row["scan_pages"]):
+        raise ValueError("invalid range coverage")
+    if row["prefault"] != 1 - row["incremental"] or row["cpu_ns"] or row["prefault_ns"]:
+        raise ValueError("invalid fixed scan accounting")
+    if "early_begin" not in row:
+        return
+    if any(row[k] < 0 for k in EARLY_COUNTS) or row["reused"] > row["covered"] or (
+            row["rescan"] + row["reused"] != row["scan_pages"]):
+        raise ValueError("invalid prescan coverage")
+    if row["early_begin"]:
+        if not row["incremental"] or row["early_cpu"] < 0 or not (
+                row["frozen"] <= row["early_begin"] <= row["early_end"] <= row["entry"]):
+            raise ValueError("invalid prescan interval")
+    elif row["early_end"] or row["covered"] or row["early_cpu"] != -1:
+        raise ValueError("prescan activity without a start")
+
+
 def check(row):
     if row["incremental"] and row.get("fallback"):
         raise ValueError("fallback must be a full dump")
-    if not 0 < row["freeze"] <= row["total"]:
+    if "phase_timing" in row:
+        check_edges(row)
+    elif not 0 < row["freeze"] <= row["total"]:
         raise ValueError("invalid freeze or total duration")
-    if not 0 <= row["thaw_to_publish"] <= row["total"] - row["freeze"]:
+    elif not 0 <= row["thaw_to_publish"] <= row["total"] - row["freeze"]:
         raise ValueError("publication outside post-thaw interval")
     if row["bytes"] % 4096:
         raise ValueError("partial page")
@@ -77,16 +111,17 @@ def check(row):
         return
     check_smaps(row)
     check_scan(row)
-    if row["freeze_delta"] or row["total_delta"]:
-        raise ValueError("nonzero accounting delta")
     cpu = row.get("cpu_ns", 0)
-    if cpu < 0 or (row["mode"] != "cpu" and cpu):
-        raise ValueError("unexpected CPU copy time")
-    prefault = row.get("prefault_ns", 0)
-    if prefault < 0 or row["freeze"] != sum(row[k] for k in "BCDEFGHIJ") + cpu + prefault:
-        raise ValueError("overlap or gap during freeze")
-    if row["total"] != row["freeze"] + sum(row[k] for k in "AKLM"):
-        raise ValueError("overlap or gap outside freeze")
+    if "phase_timing" not in row:
+        if row["freeze_delta"] or row["total_delta"]:
+            raise ValueError("nonzero accounting delta")
+        if cpu < 0 or (row["mode"] != "cpu" and cpu):
+            raise ValueError("unexpected CPU copy time")
+        prefault = row.get("prefault_ns", 0)
+        if prefault < 0 or row["freeze"] != sum(row[k] for k in "BCDEFGHIJ") + cpu + prefault:
+            raise ValueError("overlap or gap during freeze")
+        if row["total"] != row["freeze"] + sum(row[k] for k in "AKLM"):
+            raise ValueError("overlap or gap outside freeze")
     if row["parent_bytes"] % 4096 or (not row["incremental"] and row["parent_bytes"]):
         raise ValueError("invalid parent reference")
     recovered = row.get("fault_resubmits", 0)
@@ -115,21 +150,32 @@ def check(row):
 
 
 def rows(log):
-    pending = None
+    pending = edges = early = None
     workers = []
     for line in log:
-        for name in ("DSA_SCAN_WORKER", "DSA_COPY_RESULT", "DSA_COPY_NS", "DSA_NATIVE_NS"):
+        for name in ("DSA_SCAN_EARLY", "DSA_SCAN_WORKER", "DSA_SCAN_EDGES", "DSA_COPY_RESULT", "DSA_COPY_NS", "DSA_NATIVE_NS"):
             if name + " " in line:
                 break
         else:
             continue
         parts = line.split(name + " ", 1)[1].split()
-        entry = {k: v if k == "mode" else int(v)
+        entry = {k: v if k in ("mode", "reason") else int(v)
                  for k, v in (token.split("=", 1) for token in parts)}
         if len(entry) != len(parts):
             raise ValueError(f"duplicate field in {name}")
+        if name == "DSA_SCAN_EARLY":
+            if pending or workers or early or edges or not all(k in entry for k in EARLY_FIELDS):
+                raise ValueError("misplaced or incomplete prescan record")
+            early = entry
+            continue
+        if name == "DSA_SCAN_EDGES":
+            fields = EDGES + EDGE_COUNTS + ("main_cpu", "prefault", "phase_timing")
+            if pending or edges or not all(k in entry for k in fields):
+                raise ValueError("misplaced or incomplete scan edges")
+            edges = entry
+            continue
         if name == "DSA_SCAN_WORKER":
-            if pending is not None or not all(k in entry for k in ("index", "cpu") + WORKER_COUNTS):
+            if pending is not None or edges or not all(k in entry for k in ("index", "cpu") + WORKER_COUNTS):
                 raise ValueError("misplaced or incomplete scan worker record")
             workers.append(entry)
             continue
@@ -139,8 +185,22 @@ def rows(log):
             if workers or "host_scan" in entry:
                 entry["scan_worker_stats"] = sorted(workers, key=lambda w: w["index"])
                 workers = []
-            pending = entry
+            # Fixed timestamps precede the final counters. No A-M record follows.
+            if edges:
+                if entry.keys() & edges.keys() or (early and early.keys() & (entry.keys() | edges.keys())):
+                    raise ValueError("duplicate scan field")
+                entry.update(edges)
+                entry.update(early or {})
+                edges = early = None
+                check(entry)
+                yield entry
+            elif early:
+                raise ValueError("missing scan edges")
+            else:
+                pending = entry
             continue
+        if early or edges:
+            raise ValueError("mixed timing records")
         if any(k in entry for k in SMAPS_FIELDS + SCAN_FIELDS):
             raise ValueError("prefetch and scan counters must be in DSA_COPY_RESULT")
         if name == "DSA_COPY_NS":
@@ -154,7 +214,7 @@ def rows(log):
             entry["mode"] = "native"
         check(entry)
         yield entry
-    if pending is not None or workers:
+    if pending is not None or workers or early or edges:
         raise ValueError("truncated log")
 
 
@@ -188,6 +248,19 @@ def summarize(group):
         result["smaps_cpus"] = None
         result.update(dict.fromkeys(SMAPS_COUNTS))
         result.update(dict.fromkeys(k + "_ms" for k in SMAPS_TIMES))
+    if "phase_timing" in first:
+        counts.extend(EDGE_COUNTS + ("tasks", "parent_bytes", "copy_wd", "batch_wd", "submissions",
+                                     "retries", "fault_resubmits"))
+        result.update({k: first[k] for k in ("phase_timing", "prefault", "batch", "window", "move_max",
+                                             "batch_max", "wqs")})
+        if "early_begin" in first:
+            counts.extend(EARLY_COUNTS)
+            result["prescan_reasons"] = sorted({r["reason"] for r in group})
+        for label, start, end in (("freeze", "frozen", "thaw"), ("to_entry", "frozen", "entry"),
+                                  ("entry_to_ready", "entry", "ready"), ("to_ready", "frozen", "ready")):
+            result[label + "_ms"] = mean(r[end] - r[start] for r in group) / 1e6
+        result.update({k: mean(r[k] for r in group) for k in counts})
+        return result
     if "prefault_ns" in first:
         result["prefault_ms"] = mean(r["prefault_ns"] for r in group) / 1e6
     if first["mode"] == "cpu":
@@ -234,7 +307,8 @@ def main():
                              f"got {r.get('smaps_prefetch', 'missing')}")
             keys = ("mode", "incremental", "fallback", "batch", "window", "move_max", "batch_max", "wqs",
                     "smaps_prefetch") + SCAN_GROUP
-            groups[tuple(r.get(k) for k in keys), "prefault_ns" in r].append(r)
+            groups[tuple(r.get(k) for k in keys), "prefault_ns" in r,
+                   "phase_timing" in r, "early_begin" in r].append(r)
     print(json.dumps([summarize(group) for group in groups.values()], indent=2))
 
 
