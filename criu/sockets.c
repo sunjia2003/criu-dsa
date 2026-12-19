@@ -1,3 +1,5 @@
+#include <pthread.h>
+#include <signal.h>
 #include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -801,50 +803,6 @@ static int inet_receive_one(struct nlmsghdr *h, struct ns_id *ns, void *arg)
 	return inet_collect_one(h, i->sdiag_family, type, ns);
 }
 
-struct diag_receiver {
-	int (*receive)(struct nlmsghdr *, struct ns_id *, void *);
-	int (*error)(int, struct ns_id *, void *);
-	void *arg;
-	bool terminal_error;
-};
-
-static int diag_receive(struct nlmsghdr *h, struct ns_id *ns, void *arg)
-{
-	struct diag_receiver *r = arg;
-
-	bc.net_bytes += h->nlmsg_len;
-	return r->receive(h, ns, r->arg);
-}
-
-static int diag_error(int err, struct ns_id *ns, void *arg)
-{
-	struct diag_receiver *r = arg;
-
-	r->terminal_error = true;
-	return r->error(err, ns, r->arg);
-}
-
-static int do_collect_req(int nl, struct sock_diag_req *req, int size,
-			  int (*receive_callback)(struct nlmsghdr *h, struct ns_id *ns, void *),
-			  int (*error_callback)(int err, struct ns_id *ns, void *), struct ns_id *ns, void *arg)
-{
-	int tmp;
-
-	if (bc_enabled()) {
-		struct diag_receiver r = { .receive = receive_callback, .error = error_callback, .arg = arg };
-
-		bc.net_requests++;
-		tmp = do_rtnl_req(nl, req, size, diag_receive, diag_error, ns, &r);
-		if (!tmp || r.terminal_error)
-			bc.net_done++;
-	} else {
-		tmp = do_rtnl_req(nl, req, size, receive_callback, error_callback, ns, arg);
-	}
-	if (tmp == 0)
-		set_collect_bit(req->r.n.sdiag_family, req->r.n.sdiag_protocol);
-	return tmp;
-}
-
 static int collect_err(int err, struct ns_id *ns, void *arg)
 {
 	struct sock_diag_greq *gr = arg;
@@ -904,10 +862,34 @@ static int collect_err(int err, struct ns_id *ns, void *arg)
 	return err;
 }
 
-int collect_sockets(struct ns_id *ns)
+/* The protocol list is fixed. ICMP entries only set the original collect bit. */
+struct diag_query {
+	struct sock_diag_req req;
+	int (*receive)(struct nlmsghdr *, struct ns_id *, void *);
+	int end;
+};
+
+struct diag_dump {
+	struct ns_id *ns;
+	struct diag_query queries[_MAX_CL_BIT];
+	unsigned int count;
+	pthread_t thread;
+	int nl, cpu, error;
+	char *data;
+	int size, capacity;
+};
+
+static struct diag_dump *pending_diag;
+
+static void diag_add(struct diag_dump *d, const struct sock_diag_req *req,
+		     int (*receive)(struct nlmsghdr *, struct ns_id *, void *))
 {
-	int err = 0, tmp;
-	int nl = ns->net.nlsk;
+	BUG_ON(d->count >= ARRAY_SIZE(d->queries));
+	d->queries[d->count++] = (struct diag_query){ .req = *req, .receive = receive };
+}
+
+static void diag_prepare(struct diag_dump *d)
+{
 	struct sock_diag_req req;
 
 	memset(&req, 0, sizeof(req));
@@ -920,14 +902,7 @@ int collect_sockets(struct ns_id *ns)
 	req.r.u.sdiag_family = AF_UNIX;
 	req.r.u.udiag_states = -1; /* All */
 	req.r.u.udiag_show = UDIAG_SHOW_NAME | UDIAG_SHOW_VFS | UDIAG_SHOW_PEER | UDIAG_SHOW_ICONS | UDIAG_SHOW_RQLEN;
-	if (bc_enabled()) {
-		bc.net_tid = syscall(SYS_gettid);
-		bc.net_cpu = sched_getcpu();
-		bc.net_begin = bc_now();
-	}
-	tmp = do_collect_req(nl, &req, sizeof(req), unix_receive_one, collect_err, ns, &req.r.u);
-	if (tmp)
-		err = tmp;
+	diag_add(d, &req, unix_receive_one);
 
 	/* Collect IPv4 TCP sockets */
 	req.r.i.sdiag_family = AF_INET;
@@ -937,43 +912,35 @@ int collect_sockets(struct ns_id *ns)
 	req.r.i.idiag_states = (1 << TCP_LISTEN) | (1 << TCP_ESTABLISHED) | (1 << TCP_FIN_WAIT1) |
 			       (1 << TCP_FIN_WAIT2) | (1 << TCP_CLOSE_WAIT) | (1 << TCP_LAST_ACK) | (1 << TCP_CLOSING) |
 			       (1 << TCP_SYN_SENT);
-	tmp = do_collect_req(nl, &req, sizeof(req), inet_receive_one, collect_err, ns, &req.r.i);
-	if (tmp)
-		err = tmp;
+	diag_add(d, &req, inet_receive_one);
 
 	/* Collect IPv4 UDP sockets */
 	req.r.i.sdiag_family = AF_INET;
 	req.r.i.sdiag_protocol = IPPROTO_UDP;
 	req.r.i.idiag_ext = 0;
 	req.r.i.idiag_states = -1; /* All */
-	tmp = do_collect_req(nl, &req, sizeof(req), inet_receive_one, collect_err, ns, &req.r.i);
-	if (tmp)
-		err = tmp;
+	diag_add(d, &req, inet_receive_one);
 
 	/* Collect IPv4 UDP-lite sockets */
 	req.r.i.sdiag_family = AF_INET;
 	req.r.i.sdiag_protocol = IPPROTO_UDPLITE;
 	req.r.i.idiag_ext = 0;
 	req.r.i.idiag_states = -1; /* All */
-	tmp = do_collect_req(nl, &req, sizeof(req), inet_receive_one, collect_err, ns, &req.r.i);
-	if (tmp)
-		err = tmp;
+	diag_add(d, &req, inet_receive_one);
 
 	/* Collect IPv4 RAW sockets */
 	req.r.i.sdiag_family = AF_INET;
 	req.r.i.sdiag_protocol = IPPROTO_RAW;
 	req.r.i.idiag_ext = 0;
 	req.r.i.idiag_states = -1; /* All */
-	tmp = do_collect_req(nl, &req, sizeof(req), inet_receive_one, collect_err, ns, &req.r.i);
-	if (tmp)
-		err = tmp;
+	diag_add(d, &req, inet_receive_one);
 
 	/* Collect IPv4 ICMP sockets */
 	req.r.i.sdiag_family = AF_INET;
 	req.r.i.sdiag_protocol = IPPROTO_ICMP;
 	req.r.i.idiag_ext = 0;
 	req.r.i.idiag_states = -1; /* All */
-	set_collect_bit(req.r.n.sdiag_family, req.r.n.sdiag_protocol);
+	diag_add(d, &req, NULL);
 
 	/* Collect IPv6 TCP sockets */
 	req.r.i.sdiag_family = AF_INET6;
@@ -983,65 +950,171 @@ int collect_sockets(struct ns_id *ns)
 	req.r.i.idiag_states = (1 << TCP_LISTEN) | (1 << TCP_ESTABLISHED) | (1 << TCP_FIN_WAIT1) |
 			       (1 << TCP_FIN_WAIT2) | (1 << TCP_CLOSE_WAIT) | (1 << TCP_LAST_ACK) | (1 << TCP_CLOSING) |
 			       (1 << TCP_SYN_SENT);
-	tmp = do_collect_req(nl, &req, sizeof(req), inet_receive_one, collect_err, ns, &req.r.i);
-	if (tmp)
-		err = tmp;
+	diag_add(d, &req, inet_receive_one);
 
 	/* Collect IPv6 UDP sockets */
 	req.r.i.sdiag_family = AF_INET6;
 	req.r.i.sdiag_protocol = IPPROTO_UDP;
 	req.r.i.idiag_ext = 0;
 	req.r.i.idiag_states = -1; /* All */
-	tmp = do_collect_req(nl, &req, sizeof(req), inet_receive_one, collect_err, ns, &req.r.i);
-	if (tmp)
-		err = tmp;
+	diag_add(d, &req, inet_receive_one);
 
 	/* Collect IPv6 UDP-lite sockets */
 	req.r.i.sdiag_family = AF_INET6;
 	req.r.i.sdiag_protocol = IPPROTO_UDPLITE;
 	req.r.i.idiag_ext = 0;
 	req.r.i.idiag_states = -1; /* All */
-	tmp = do_collect_req(nl, &req, sizeof(req), inet_receive_one, collect_err, ns, &req.r.i);
-	if (tmp)
-		err = tmp;
+	diag_add(d, &req, inet_receive_one);
 
 	/* Collect IPv6 RAW sockets */
 	req.r.i.sdiag_family = AF_INET6;
 	req.r.i.sdiag_protocol = IPPROTO_RAW;
 	req.r.i.idiag_ext = 0;
 	req.r.i.idiag_states = -1; /* All */
-	tmp = do_collect_req(nl, &req, sizeof(req), inet_receive_one, collect_err, ns, &req.r.i);
-	if (tmp)
-		err = tmp;
+	diag_add(d, &req, inet_receive_one);
 
 	/* Collect IPv6 ICMP sockets */
 	req.r.i.sdiag_family = AF_INET6;
 	req.r.i.sdiag_protocol = IPPROTO_ICMPV6;
 	req.r.i.idiag_ext = 0;
 	req.r.i.idiag_states = -1; /* All */
-	set_collect_bit(req.r.n.sdiag_family, req.r.n.sdiag_protocol);
+	diag_add(d, &req, NULL);
 
 	req.r.p.sdiag_family = AF_PACKET;
 	req.r.p.sdiag_protocol = 0;
 	req.r.p.pdiag_show = PACKET_SHOW_INFO | PACKET_SHOW_MCLIST | PACKET_SHOW_FANOUT | PACKET_SHOW_RING_CFG;
-	tmp = do_collect_req(nl, &req, sizeof(req), packet_receive_one, collect_err, ns, &req.r.p);
-	if (tmp)
-		err = tmp;
+	diag_add(d, &req, packet_receive_one);
 
 	req.r.n.sdiag_family = AF_NETLINK;
 	req.r.n.sdiag_protocol = NDIAG_PROTO_ALL;
 	req.r.n.ndiag_show = NDIAG_SHOW_GROUPS;
-	tmp = do_collect_req(nl, &req, sizeof(req), netlink_receive_one, collect_err, ns, &req.r.n);
-	if (bc_enabled()) {
-		bc.net_end = bc_now();
-		bc.net_complete = bc.net_done == bc.net_requests;
-	}
-	if (tmp)
-		err = tmp;
+	diag_add(d, &req, netlink_receive_one);
+}
 
-	/* don't need anymore */
-	close(nl);
-	ns->net.nlsk = -1;
+/* As in do_rtnl_req(), never overlap two requests on the same socket.
+ * Keep whole netlink messages including DONE/ERROR for ordered replay.
+ * The worker must not use the static receive buffer or CRIU logger.
+ */
+#define DIAG_CHUNK (16 * 1024)
+#define DIAG_LIMIT (64 * 1024 * 1024)
+
+static int diag_capture(struct diag_dump *d, struct diag_query *q)
+{
+	struct sockaddr_nl addr = { .nl_family = AF_NETLINK };
+	ssize_t n;
+
+	do {
+		n = sendto(d->nl, &q->req, sizeof(q->req), 0, (struct sockaddr *)&addr, sizeof(addr));
+	} while (n < 0 && errno == EINTR);
+	if (n != (ssize_t)sizeof(q->req))
+		return n < 0 ? errno : EIO;
+	bc.net_requests++;
+
+	for (;;) {
+		struct nlmsghdr *h;
+		int len;
+
+		if (d->capacity - d->size < DIAG_CHUNK) {
+			int cap = d->capacity ? d->capacity * 2 : DIAG_CHUNK;
+			char *next;
+
+			if (cap > DIAG_LIMIT)
+				return E2BIG;
+			next = realloc(d->data, cap);
+			if (!next)
+				return ENOMEM;
+			d->data = next;
+			d->capacity = cap;
+		}
+		do {
+			n = recv(d->nl, d->data + d->size, DIAG_CHUNK, MSG_TRUNC);
+		} while (n < 0 && errno == EINTR);
+		if (n <= 0)
+			return n < 0 ? errno : EPIPE;
+		if (n > DIAG_CHUNK)
+			return EMSGSIZE;
+		len = n;
+		h = (struct nlmsghdr *)(d->data + d->size);
+		d->size += NLMSG_ALIGN(n);
+		for (; NLMSG_OK(h, len); h = NLMSG_NEXT(h, len)) {
+			if (h->nlmsg_seq != CR_NLMSG_SEQ)
+				continue;
+			if (h->nlmsg_type == NLMSG_DONE || h->nlmsg_type == NLMSG_ERROR) {
+				int payload = h->nlmsg_type == NLMSG_DONE ? sizeof(int) : sizeof(struct nlmsgerr);
+
+				if (h->nlmsg_len < NLMSG_LENGTH(payload))
+					return EMSGSIZE;
+				q->end = d->size;
+				bc.net_done++;
+				return 0;
+			}
+			bc.net_bytes += h->nlmsg_len;
+		}
+		if (len > 0)
+			return EPROTO;
+	}
+}
+
+static void *diag_worker(void *arg)
+{
+	struct diag_dump *d = arg;
+	unsigned int i;
+
+	if (d->cpu >= 0) {
+		cpu_set_t cpus;
+
+		CPU_ZERO(&cpus);
+		CPU_SET(d->cpu, &cpus);
+		if (sched_setaffinity(0, sizeof(cpus), &cpus)) {
+			d->error = errno;
+			return NULL;
+		}
+	}
+	bc.net_tid = syscall(SYS_gettid);
+	bc.net_cpu = sched_getcpu();
+	if (bc.net_cpu < 0) {
+		d->error = errno;
+		return NULL;
+	}
+	bc.net_begin = bc_now();
+	for (i = 0; i < d->count; i++) {
+		if (!d->queries[i].receive)
+			continue;
+		d->error = diag_capture(d, &d->queries[i]);
+		if (d->error)
+			break;
+	}
+	bc.net_end = bc_now();
+	bc.net_complete = !d->error && bc.net_done == bc.net_requests;
+	return NULL;
+}
+
+/* Only the main thread invokes protocol callbacks and updates socket_cl_bits. */
+static int diag_commit(struct diag_dump *d, bool replay)
+{
+	struct ns_id *ns = d->ns;
+	int err = 0, pos = 0;
+	unsigned int i;
+
+	for (i = 0; i < d->count; i++) {
+		struct diag_query *q = &d->queries[i];
+		int tmp = 0;
+
+		if (q->receive) {
+			if (replay) {
+				tmp = rtnl_process_reply(d->data + pos, q->end - pos, q->receive,
+							 collect_err, ns, &q->req.r);
+				pos = q->end;
+			} else {
+				tmp = do_rtnl_req(d->nl, &q->req, sizeof(q->req), q->receive,
+						  collect_err, ns, &q->req.r);
+			}
+		}
+		if (tmp == 0)
+			set_collect_bit(q->req.r.n.sdiag_family, q->req.r.n.sdiag_protocol);
+		else
+			err = tmp;
+	}
 
 	if (err && (ns->type == NS_CRIU)) {
 		/*
@@ -1053,6 +1126,110 @@ int collect_sockets(struct ns_id *ns)
 	}
 
 	return err;
+}
+
+static int diag_join(bool cancel)
+{
+	struct diag_dump *d = pending_diag;
+	int ret = 0, err;
+
+	if (!d)
+		return 0;
+	/* Deferred cancellation wakes sendto/recv. All allocations belong to d. */
+	if (cancel)
+		pthread_cancel(d->thread);
+	err = pthread_join(d->thread, NULL);
+	if (err) {
+		pr_err("Could not join socket diagnostics: %s\n", strerror(err));
+		return -1;
+	}
+	if (!cancel) {
+		if (!bc.net_complete) {
+			pr_err("Incomplete socket diagnostics: %s\n", strerror(d->error));
+			ret = -1;
+		} else {
+			ret = diag_commit(d, true);
+		}
+	}
+	close(d->nl);
+	free(d->data);
+	free(d);
+	pending_diag = NULL;
+	return ret;
+}
+
+int bc_net_finish(void)
+{
+	return diag_join(false);
+}
+
+void bc_net_cancel(void)
+{
+	diag_join(true);
+}
+
+int collect_sockets(struct ns_id *ns)
+{
+	struct diag_dump *d;
+	sigset_t blocked, previous;
+	const char *cpu;
+	int error, restore_error;
+
+	if (!bc_enabled()) {
+		struct diag_dump sync = { .ns = ns, .nl = ns->net.nlsk };
+		int ret;
+
+		diag_prepare(&sync);
+		ret = diag_commit(&sync, false);
+		close(sync.nl);
+		ns->net.nlsk = -1;
+		return ret;
+	}
+
+	/* BC is restricted to one network namespace, prepared by the main thread. */
+	if (pending_diag)
+		goto fail;
+	d = calloc(1, sizeof(*d));
+	if (!d)
+		goto fail;
+	d->ns = ns;
+	d->nl = ns->net.nlsk;
+	d->cpu = -1;
+	cpu = getenv("CRIU_DSA_NET_CPU");
+	if (cpu) {
+		char *end;
+		long n = strtol(cpu, &end, 10);
+
+		if (*cpu < '0' || *cpu > '9' || *end || n < 0 || n >= CPU_SETSIZE) {
+			pr_err("Invalid CRIU_DSA_NET_CPU\n");
+			goto free_diag;
+		}
+		d->cpu = n;
+	}
+	diag_prepare(d);
+	sigfillset(&blocked);
+	error = pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+	if (error)
+		goto free_diag;
+	error = pthread_create(&d->thread, NULL, diag_worker, d);
+	restore_error = pthread_sigmask(SIG_SETMASK, &previous, NULL);
+	if (error) {
+		pr_err("Could not start socket diagnostics: %s\n", strerror(error));
+		goto free_diag;
+	}
+	ns->net.nlsk = -1;
+	pending_diag = d;
+	if (restore_error) {
+		bc_net_cancel();
+		return -1;
+	}
+	return 0;
+free_diag:
+	free(d);
+fail:
+	close(ns->net.nlsk);
+	ns->net.nlsk = -1;
+	return -1;
 }
 
 static uint32_t last_ns_id = 0;

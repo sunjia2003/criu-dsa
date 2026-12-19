@@ -10,8 +10,8 @@
 #include "libnetlink.h"
 #include "util.h"
 
-static int nlmsg_receive(char *buf, int len, int (*cb)(struct nlmsghdr *, struct ns_id *ns, void *),
-			 int (*err_cb)(int, struct ns_id *, void *), struct ns_id *ns, void *arg)
+int rtnl_process_reply(char *buf, int len, int (*cb)(struct nlmsghdr *, struct ns_id *ns, void *),
+		       int (*err_cb)(int, struct ns_id *, void *), struct ns_id *ns, void *arg)
 {
 	struct nlmsghdr *hdr;
 
@@ -116,7 +116,7 @@ int do_rtnl_req(int nl, void *req, int size, int (*receive_callback)(struct nlms
 			goto err;
 		}
 
-		err = nlmsg_receive(buf, err, receive_callback, error_callback, ns, arg);
+		err = rtnl_process_reply(buf, err, receive_callback, error_callback, ns, arg);
 		if (err < 0)
 			goto err;
 		if (err == 0)

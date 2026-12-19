@@ -4,6 +4,8 @@
 #define CR_NLMSG_SEQ 24680 /* arbitrary chosen */
 
 struct ns_id;
+extern int rtnl_process_reply(char *buf, int len, int (*cb)(struct nlmsghdr *, struct ns_id *, void *),
+			      int (*err_cb)(int, struct ns_id *, void *), struct ns_id *ns, void *arg);
 extern int do_rtnl_req(int nl, void *req, int size,
 		       int (*receive_callback)(struct nlmsghdr *h, struct ns_id *ns, void *),
 		       int (*error_callback)(int err, struct ns_id *ns, void *), struct ns_id *ns, void *);

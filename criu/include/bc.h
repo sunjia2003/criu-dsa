@@ -4,7 +4,7 @@
 #include <stdbool.h>
 #include "int.h"
 
-#define BC_THREADS 2
+#define BC_THREADS 3
 
 /* Each event has a single writer. Read worker fields only after join. */
 struct bc_events {
@@ -24,5 +24,7 @@ static inline bool bc_enabled(void)
 	return bc.active;
 }
 u64 bc_now(void);
+int bc_net_finish(void);
+void bc_net_cancel(void);
 
 #endif

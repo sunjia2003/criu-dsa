@@ -1502,6 +1502,10 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 	}
 
 	if (bc_enabled()) {
+		/* The worker only owns raw replies. Commit on this thread before
+		 * the first injection and before any FD or socket-map consumer. */
+		if (bc_net_finish())
+			goto err;
 		if (!bc.read_end || !bc.consume || bc.batches != bc.consumed ||
 		    smaps_stats.used != 1 || smaps_stats.bytes != bc.bytes || !bc.net_complete) {
 			pr_err("Incomplete BC collection before parasite injection\n");
@@ -1935,6 +1939,7 @@ static int cr_dump_finish(int ret)
 	int post_dump_ret = 0;
 	int plugin_ret;
 
+	bc_net_cancel();
 	if (smaps_prefetch_cleanup())
 		ret = -1;
 
