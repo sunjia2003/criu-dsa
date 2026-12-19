@@ -28,6 +28,7 @@ struct dc_config {
 };
 
 struct dc_result {
+	u64 first_submit;
 	u64 build_ns, submit_ns, wait_ns, cpu_ns, prefault_ns;
 	u64 copies, batches, submissions, retries, bytes, fault_resubmits;
 	u32 completed, status;
@@ -37,7 +38,7 @@ struct dc_result {
  * except task source addresses, interpreted only in their owning mm. */
 struct dc_rpc {
 	struct dc_config cfg;
-	u32 cursor, first, count, offset, length, prefault, cpu;
+	u32 cursor, first, count, offset, length, prefault, cpu, skip_timing;
 	struct dc_result result;
 };
 #endif

@@ -109,17 +109,80 @@ int dc_scan_configure(bool copying)
 	return 0;
 }
 
-static int classify(struct scan_worker *w)
+static int add_run(struct scan_worker *w, u64 start, u64 end, u32 flags)
+{
+	struct scan_run *last = w->nr ? &w->runs[w->nr - 1] : NULL;
+	u32 pages = (end - start) / PAGE_SIZE;
+
+	if (flags == PE_PARENT)
+		w->counts.parent += pages;
+	else
+		w->counts.present += pages;
+	if (last && last->flags == flags && last->address + last->length == start)
+		last->length += end - start;
+	else if (w->nr < SCAN_PAGES)
+		w->runs[w->nr++] = (struct scan_run){ start, end - start, flags };
+	else
+		return -1;
+	return 0;
+}
+
+/* PAGEMAP_SCAN already filtered file/zero/absent pages. Its holes carry
+ * no selection at all, including when a parent image exists. Split at
+ * every stack page before consulting the shared lazy/parent rule. */
+static int classify_regions(struct scan_worker *w, const struct page_region *regs,
+			    size_t nr, u64 start, u64 end)
+{
+	u64 cursor = start;
+	size_t i;
+
+	for (i = 0; i < nr; i++) {
+		u64 addr = max(start, (u64)regs[i].start);
+		u64 limit = min(end, (u64)regs[i].end);
+		bool dirty = regs[i].categories & PAGE_IS_SOFT_DIRTY;
+
+		if (addr >= limit)
+			continue;
+		if (addr < cursor || ((addr | limit) & (PAGE_SIZE - 1)))
+			return -1;
+		w->visits += (addr > cursor) + (limit - addr) / PAGE_SIZE;
+		cursor = limit;
+		if (regs[i].categories & PAGE_IS_GUARD)
+			continue;
+		w->counts.range_pages += (limit - addr) / PAGE_SIZE;
+		while (addr < limit) {
+			u32 flags = dc_page_flags(w->item, &w->entry, addr, w->parent, dirty);
+			u64 next = limit;
+			int t;
+
+			if (flags != PE_PARENT && vma_entry_can_be_lazy(&w->entry)) {
+				for (t = 0; t < w->item->nr_threads; t++) {
+					u64 stack = dmpi(w->item)->thread_sp[t] & PAGE_MASK;
+
+					if (stack >= addr && stack < next)
+						next = stack == addr ? addr + PAGE_SIZE : stack;
+				}
+			}
+			if (add_run(w, addr, next, flags))
+				return -1;
+			w->counts.regions++;
+			addr = next;
+		}
+	}
+	w->visits += cursor < end;
+	return 0;
+}
+
+static int classify_pread(struct scan_worker *w)
 {
 	VmaEntry *e = &w->entry;
 	u64 addr = e->start;
 
 	if (pmc_fill(&w->pmc, addr, e->end) || w->pmc.end <= addr)
 		return -1;
-	w->nr = w->visits = 0;
+	w->counts.pread_pages += (e->end - addr) / PAGE_SIZE;
 	while (addr < e->end) {
 		struct page_info info = {};
-		struct scan_run *last;
 		u32 flags;
 
 		if (should_dump_page(&w->pmc, e, addr, &info))
@@ -132,16 +195,34 @@ static int classify(struct scan_worker *w)
 			continue;
 		}
 		flags = dc_page_flags(w->item, e, addr, w->parent, info.softdirty);
-		if (flags == PE_PARENT)
-			w->counts.parent++;
-		else
-			w->counts.present++;
-		last = w->nr ? &w->runs[w->nr - 1] : NULL;
-		if (last && last->flags == flags && last->address + last->length == addr)
-			last->length += PAGE_SIZE;
-		else
-			w->runs[w->nr++] = (struct scan_run){ addr, PAGE_SIZE, flags };
+		if (add_run(w, addr, addr + PAGE_SIZE, flags))
+			return -1;
 		addr += PAGE_SIZE;
+	}
+	return 0;
+}
+
+static int classify(struct scan_worker *w)
+{
+	VmaEntry *e = &w->entry;
+	u64 addr = e->start;
+
+	w->nr = w->visits = 0;
+	if (!w->pmc.regs) {
+		if (classify_pread(w))
+			return -1;
+	} else {
+		while (addr < e->end) {
+			u64 end;
+
+			if (pmc_fill(&w->pmc, addr, e->end))
+				return -1;
+			end = min((u64)w->pmc.end, (u64)e->end);
+			if (end <= addr || (end & (PAGE_SIZE - 1)) ||
+			    classify_regions(w, w->pmc.regs, w->pmc.regs_len, addr, end))
+				return -1;
+			addr = end;
+		}
 	}
 	w->counts.blocks++;
 	w->counts.pages += (e->end - e->start) / PAGE_SIZE;
@@ -318,6 +399,9 @@ static void add_counts(struct dc_scan_counts *dst, const struct dc_scan_counts *
 	dst->present += src->present;
 	dst->parent += src->parent;
 	dst->runs += src->runs;
+	dst->range_pages += src->range_pages;
+	dst->regions += src->regions;
+	dst->pread_pages += src->pread_pages;
 }
 
 int dc_scan_close(struct dc_scan *p)

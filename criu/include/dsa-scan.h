@@ -10,16 +10,20 @@ struct dc_scan;
 
 struct dc_scan_counts {
 	unsigned long long blocks, pages, present, parent, runs;
+	unsigned long long range_pages, regions, pread_pages;
 };
 
 struct dc_scan_stats {
 	unsigned int workers, pools, started, active;
 	unsigned long long serial_pages;
+	bool fixed_edges;
+	u64 entry, ready, submit;
 	struct dc_scan_counts total;
 };
 
 extern struct dc_scan_stats dc_scan_stats;
 int dc_scan_configure(bool copying);
+u64 dc_scan_now(void);
 u32 dc_page_flags(struct pstree_item *item, VmaEntry *entry, u64 addr, bool parent, bool dirty);
 int dc_scan_vma(struct dc_scan **pool, struct pstree_item *item, struct vma_area *vma,
 		const struct list_head *head, bool parent, struct dc_image *im);

@@ -707,6 +707,8 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
 	if (mdc->parent_ie)
 		parent_predump_mode = mdc->parent_ie->pre_dump_mode;
 
+	if (im && dc_scan_stats.fixed_edges && !dc_scan_stats.entry)
+		dc_scan_stats.entry = dc_scan_now();
 	if (im)
 		dc_switch(DC_SCAN);
 	list_for_each_entry(vma_area, &vma_area_list->h, list) {
@@ -720,6 +722,8 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
 	}
 
 	if (im) {
+		if (dc_scan_stats.fixed_edges && !dc_scan_stats.ready)
+			dc_scan_stats.ready = dc_scan_now();
 		ret = dc_scan_close(pool);
 		pool = NULL;
 		if (ret)

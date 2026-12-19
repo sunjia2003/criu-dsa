@@ -15,6 +15,7 @@ typedef uint64_t u64;
 
 static unsigned int accepted, attempts, first_queue, fault;
 static u64 ticks;
+static u32 skip_timing;
 static unsigned char *fault_src, *fault_dst;
 static unsigned int fault_mask, retried;
 static void *queues[] = { (void *)1, (void *)2, (void *)3 };
@@ -133,6 +134,8 @@ static void check(u32 copies, u32 batch, u32 max_batch, u32 move, u32 fail)
 		a.length--;
 	if (fail == 6)
 		a.first = DC_TASK_BYTES / sizeof(struct dc_task);
+	a.skip_timing = skip_timing;
+	ticks = 0;
 	ret = dc_run(&a, base, queues, &w);
 	assert((ret != 0) == !!fail);
 	if (fail)
@@ -148,6 +151,11 @@ static void check(u32 copies, u32 batch, u32 max_batch, u32 move, u32 fail)
 	assert(a.result.retries == submitted && a.result.copies == copies && a.result.batches == groups);
 	assert(a.result.completed == 1 && a.result.bytes == a.length && a.cursor == (first_queue + accepted) % 3);
 	assert(!memcmp(base + a.offset, source, a.length));
+	if (skip_timing) {
+		assert(ticks == 1 && a.result.first_submit == 1);
+		assert(!a.result.prefault_ns && !a.result.build_ns && !a.result.submit_ns && !a.result.wait_ns);
+		goto out;
+	}
 	assert(a.result.prefault_ns == 1);
 	assert(a.result.build_ns == a.result.submit_ns && a.result.wait_ns == a.result.build_ns);
 	assert(a.result.wait_ns == (copies + DC_WINDOW - 1) / DC_WINDOW);
@@ -242,6 +250,12 @@ int main(void)
 		}
 	for (i = 1; i <= 6; i++)
 		check(33, 1, 32, 4096, i);
+	skip_timing = 1;
+	check(1, 0, 32, 4096, 0);
+	check(257, 0, 32, 4096, 0);
+	check(257, 1, 32, 4096, 0);
+	check(33, 1, 32, 4096, 3);
+	check(33, 1, 32, 4096, 4);
 	puts("DSA-Copy window tests passed");
 	return 0;
 }

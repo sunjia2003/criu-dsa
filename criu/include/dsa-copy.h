@@ -29,7 +29,7 @@ enum dc_phase {
 extern bool dc_enabled, dc_copying;
 int dc_begin(pid_t pid);
 void dc_switch(enum dc_phase next);
-void dc_freeze(bool enter);
+u64 dc_freeze(bool enter);
 void dc_check_native(u64 usec);
 int dc_track_fd(int type, int fd);
 int dc_publish(void);

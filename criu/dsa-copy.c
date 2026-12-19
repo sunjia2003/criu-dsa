@@ -12,6 +12,7 @@
 #include <linux/magic.h>
 #include <linux/memfd.h>
 #include <time.h>
+#include <sched.h>
 #include <unistd.h>
 
 #include "types.h"
@@ -74,6 +75,11 @@ static u64 dc_now(void)
 	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
 }
 
+u64 dc_scan_now(void)
+{
+	return dc_now();
+}
+
 static void account(enum dc_phase next, u64 now)
 {
 	if (now < dc.last)
@@ -85,7 +91,7 @@ static void account(enum dc_phase next, u64 now)
 
 void dc_switch(enum dc_phase next)
 {
-	if (dc_enabled)
+	if (dc_enabled && !dc_scan_stats.fixed_edges)
 		account(next, dc_now());
 }
 
@@ -94,10 +100,8 @@ void dc_check_native(u64 usec)
 	dc.native_us = usec;
 }
 
-void dc_freeze(bool enter)
+u64 dc_freeze(bool enter)
 {
-	if (!dc_enabled)
-		return;
 	if (enter) {
 		dc.frozen = dc_now();
 		account(DC_CONTEXT, dc.frozen);
@@ -105,6 +109,7 @@ void dc_freeze(bool enter)
 		dc.thaw = dc_now();
 		account(DC_FINISH, dc.thaw);
 	}
+	return dc.last;
 }
 
 #if defined(__x86_64__) && !defined(__ILP32__)
@@ -464,6 +469,7 @@ int dc_begin(pid_t pid)
 	dc.cpu = !strcmp(mode, "cpu");
 	if (smaps_prefetch_configure(dc_copying) || dc_scan_configure(dc_copying))
 		return -1;
+	dc_scan_stats.fixed_edges = dc_scan_stats.workers && !dc.cpu;
 	dc.cfg.batch = batch && *batch == '1';
 	if (dc.cpu && dc.cfg.batch) {
 		pr_err("CPU shared-buffer capture cannot use DSA Batch\n");
@@ -598,6 +604,7 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 				   .data_bytes = dc.next - DC_DATA_OFFSET };
 	*rpc = (struct dc_rpc){ .cfg = dc.cfg,
 				.cpu = dc.cpu,
+				.skip_timing = dc_scan_stats.fixed_edges,
 				.cursor = dc.cursor,
 				.first = im->first,
 				.prefault = !ctl || !dc.incremental,
@@ -625,6 +632,11 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 	} else if (rpc->cursor >= dc.cfg.nr_wq || r->cpu_ns) {
 		return -1;
 	}
+	if (rpc->skip_timing != dc_scan_stats.fixed_edges ||
+	    (dc_scan_stats.fixed_edges && (inner || r->prefault_ns || (r->submissions && !r->first_submit))))
+		return -1;
+	if (ctl && !dc_scan_stats.submit)
+		dc_scan_stats.submit = r->first_submit;
 	if (ret || r->status || r->completed != dc.ntasks - im->first || r->bytes != im->length ||
 	    r->build_ns > elapsed || r->submit_ns > elapsed || r->wait_ns > elapsed ||
 	    inner > elapsed || r->prefault_ns > elapsed - inner) {
@@ -917,6 +929,15 @@ static void report(void)
 	/* Both source prefault and CPU copy are exclusive of F and J. */
 	sum += dc.result.cpu_ns + dc.result.prefault_ns;
 	dc_scan_report();
+	if (dc_scan_stats.fixed_edges) {
+		struct dc_scan_stats *s = &dc_scan_stats;
+
+		pr_msg("DSA_SCAN_EDGES frozen=%llu entry=%llu ready=%llu submit=%llu thaw=%llu "
+		       "range_pages=%llu regions=%llu pread_pages=%llu prefault=%d main_cpu=%d phase_timing=0\n",
+		       (unsigned long long)dc.frozen, (unsigned long long)s->entry, (unsigned long long)s->ready,
+		       (unsigned long long)s->submit, (unsigned long long)dc.thaw, s->total.range_pages,
+		       s->total.regions, s->total.pread_pages, !dc.incremental, sched_getcpu());
+	}
 	pr_msg("DSA_COPY_RESULT mode=%s batch=%u incremental=%d fallback=%d wqs=%u window=%u move_max=%u batch_max=%u "
 	       "tasks=%u copy_wd=%llu batch_wd=%llu submissions=%llu retries=%llu bytes=%llu parent_bytes=%llu "
 	       "cpu_ns=%llu prefault_ns=%llu fault_resubmits=%llu "
@@ -936,6 +957,8 @@ static void report(void)
 	       !!dc_scan_stats.workers, dc_scan_stats.workers, dc_scan_stats.pools, dc_scan_stats.started,
 	       dc_scan_stats.active, dc_scan_stats.total.blocks, dc_scan_stats.total.pages, dc_scan_stats.total.present,
 	       dc_scan_stats.total.parent, dc_scan_stats.total.runs, dc_scan_stats.serial_pages);
+	if (dc_scan_stats.fixed_edges)
+		return;
 	pr_msg("DSA_COPY_NS A=%llu B=%llu C=%llu D=%llu E=%llu F=%llu G=%llu H=%llu I=%llu "
 	       "J=%llu K=%llu L=%llu M=%llu freeze=%llu total=%llu thaw_to_publish=%llu "
 	       "native_frozen_us=%llu freeze_delta=%lld total_delta=%lld\n",
