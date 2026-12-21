@@ -84,6 +84,7 @@ static struct {
 	struct early_cache *cache;
 	unsigned int blocks, next, regions;
 	unsigned long long begin, end, covered, changed, unsafe;
+	unsigned long long l2_candidate_pages, l2_hit_pages, l2_unstable_pages;
 	int cpu;
 	const char *reason;
 	bool cancel, stopped, full, failed;
@@ -187,12 +188,12 @@ static void prescan(struct scan_worker *w)
  * final VMA parsing and register capture. Injection uses executable code,
  * its own mapping and stack. Reject user stacks and kernel-updated rseq
  * areas as well as mappings marked new/remapped in this generation. */
-static bool reusable(struct pstree_item *item, const struct vma_area *vma, const VmaEntry *hint)
+static bool common_ok(struct pstree_item *item, const struct vma_area *vma, const VmaEntry *hint)
 {
 	const VmaEntry *e = vma->e;
 	int i;
 
-	if (!vma->scan_stable || !candidate(e) || e->start != hint->start || e->end != hint->end ||
+	if (!vma->scan_stable || !candidate(e) || e->start != hint->start ||
 	    e->flags != hint->flags || e->prot != hint->prot || e->status != hint->status ||
 	    e->pgoff != hint->pgoff || e->madv != hint->madv || !dmpi(item)->thread_sp)
 		return false;
@@ -209,10 +210,16 @@ static bool reusable(struct pstree_item *item, const struct vma_area *vma, const
 	return true;
 }
 
+static bool reusable(struct pstree_item *item, const struct vma_area *vma, const VmaEntry *hint)
+{
+	return vma->e->end == hint->end && common_ok(item, vma, hint);
+}
+
 static const struct early_block *lookup(struct pstree_item *item, struct vma_area *vma, bool parent,
 					u64 start, u64 end)
 {
-	struct early_block *b;
+	const struct early_block *b;
+	const VmaEntry *e = vma->e, *hint;
 	u64 pages = (end - start) / PAGE_SIZE;
 
 	if (item != early.item)
@@ -229,11 +236,24 @@ static const struct early_block *lookup(struct pstree_item *item, struct vma_are
 		return NULL;
 	}
 	early.next++;
-	if (!reusable(item, vma, b->hint)) {
-		early.unsafe += pages;
-		return NULL;
+	hint = b->hint;
+	if (e->end == hint->end) {
+		if (reusable(item, vma, hint))
+			return b;
+	} else if (e->start == hint->start && end > start && end - start == (u64)SCAN_PAGES * PAGE_SIZE &&
+		   start >= e->start && end <= e->end && end <= hint->end) {
+		/* Only the hint changed length. The walk is from this dump.
+		 * Check stacks and rseq against the entire current VMA. */
+		early.l2_candidate_pages += pages;
+		if (!vma->scan_stable)
+			early.l2_unstable_pages += pages;
+		else if (common_ok(item, vma, hint)) {
+			early.l2_hit_pages += pages;
+			return b;
+		}
 	}
-	return b;
+	early.unsafe += pages;
+	return NULL;
 }
 
 int dc_scan_configure(bool copying)
@@ -746,11 +766,13 @@ void dc_scan_report(void)
 		pr_msg("DSA_SCAN_EARLY early_cpu=%d early_begin=%llu early_end=%llu covered=%llu reused=%llu "
 		       "rescan=%llu early_regions=%u early_blocks=%u full=%d stopped=%d early_error=%d "
 		       "unmatched=%llu unsafe=%llu reason=%s "
-		       "read_begin=%llu read_end=%llu net_begin=%llu net_end=%llu\n",
+		       "read_begin=%llu read_end=%llu net_begin=%llu net_end=%llu "
+		       "l2_candidate_pages=%llu l2_hit_pages=%llu l2_unstable_pages=%llu\n",
 		       early.cpu, early.begin, early.end, early.covered, dc_scan_stats.total.reused,
 		       dc_scan_stats.total.pages - dc_scan_stats.total.reused, early.regions, early.blocks,
 		       early.full, early.stopped, early.failed, early.changed, early.unsafe, early.reason,
-		       dc_scan_stats.read_begin, dc_scan_stats.read_end, dc_scan_stats.net_begin, dc_scan_stats.net_end);
+		       dc_scan_stats.read_begin, dc_scan_stats.read_end, dc_scan_stats.net_begin, dc_scan_stats.net_end,
+		       early.l2_candidate_pages, early.l2_hit_pages, early.l2_unstable_pages);
 	if (!dc_scan_stats.pools)
 		return;
 	for (i = 0; i < dc_scan_stats.workers; i++) {

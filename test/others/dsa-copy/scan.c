@@ -1,9 +1,25 @@
 /* Build after make criu with the criu/dsa-scan.o include/config flags,
  * -ffunction-sections -fdata-sections -Wl,--gc-sections -pthread.
- * Exercise the real selectors with a finite synthetic PAGEMAP_SCAN stream. */
+ * Exercise the real selectors with a finite synthetic PAGEMAP_SCAN stream.
+ * Run scan --real to also exercise Linux PAGEMAP_SCAN and VmFlags on
+ * anonymous mappings owned by this test process. */
 #include <assert.h>
+#define task_size_check parser_task_size_check
+#include "criu/proc_parse.c"
+#undef task_size_check
+/* Older linux/fs.h has PAGEMAP_SCAN but lacks the guard category. */
+#ifndef PAGE_IS_GUARD
+#define PAGE_IS_GUARD (1 << 8)
+#endif
 #include "criu/mem.c"
+#define inherited_fd dc_test_inherited_fd
+#include "criu/dsa-copy.c"
+#undef inherited_fd
 #include "criu/dsa-scan.c"
+int kernel_pmc_fill(pmc_t *pmc, u64 start, u64 end);
+#define pmc_fill kernel_pmc_fill
+#include "criu/pagemap-cache.c"
+#undef pmc_fill
 
 struct cr_options opts;
 struct kerndat_s kdat;
@@ -23,6 +39,10 @@ int pmc_fill(pmc_t *pmc, u64 start, u64 end)
 {
 	size_t i;
 
+	if (pmc->regs_max_len) {
+		fills++;
+		return kernel_pmc_fill(pmc, start, end);
+	}
 	pmc->start = start;
 	pmc->end = min(end, start + 7 * PAGE_SIZE);
 	/* Stop after one complete block and a short walk in the second. */
@@ -85,12 +105,6 @@ static void compare(struct scan_worker *w)
 		assert(expected == actual);
 	}
 	assert(w->counts.range_pages == w->counts.present + w->counts.parent);
-}
-
-u64 dc_scan_now(void)
-{
-	static u64 ticks;
-	return ++ticks;
 }
 
 /* The partial block contains dirty pages. Losing even one must fail. */
@@ -159,7 +173,276 @@ static void check_stop(struct scan_worker *w, struct vma_area *vma, u64 mid)
 	free(p);
 }
 
-static void check_early(struct scan_worker *w)
+/* Compare the ordered output of lookup() with a second walk of the same
+ * page table. Check every address, including holes, and the merged tasks. */
+static void compare_resize(struct scan_worker *w, struct vma_area *vma, u64 expected_reuse)
+{
+	struct dc_image im = {};
+	struct dc_task *tasks;
+	VmaEntry *e = vma->e;
+	u64 start, step = block_pages(e, dc_scan_stats.workers) * PAGE_SIZE;
+	unsigned int i, task = 0, range = 0;
+
+	memset(&dc, 0, sizeof(dc));
+	dc.arena = calloc(1, DC_DATA_OFFSET);
+	assert(dc.arena);
+	dc.limit = UINT32_MAX;
+	tasks = dc.arena + DC_TASK_OFFSET;
+	w->counts = (struct dc_scan_counts){};
+	for (start = e->start; start < e->end; start += step) {
+		unsigned int before = fills;
+		u64 end = min(start + step, (u64)e->end);
+
+		w->entry = *e;
+		w->entry.start = start;
+		w->entry.end = end;
+		w->saved = lookup(w->item, vma, true, start, end);
+		assert(!!w->saved == (start - e->start < expected_reuse * PAGE_SIZE));
+		assert(!classify(w));
+		assert(w->saved ? fills == before : fills > before);
+		for (i = 0; i < w->nr; i++) {
+			struct scan_run *run = &w->runs[i];
+
+			assert(!dc_append_range(&im, run->address, run->address, run->flags, run->length));
+		}
+	}
+	assert(w->counts.reused == expected_reuse);
+	w->saved = NULL;
+	for (start = e->start; start < e->end; start += step) {
+		u64 addr;
+
+		w->entry.start = start;
+		w->entry.end = min(start + step, (u64)e->end);
+		assert(!classify(w));
+		i = 0;
+		for (addr = start; addr < w->entry.end; addr += PAGE_SIZE) {
+			u32 expected = 0, actual = 0;
+
+			if (i < w->nr && w->runs[i].address <= addr) {
+				expected = w->runs[i].flags;
+				if (addr + PAGE_SIZE == w->runs[i].address + w->runs[i].length)
+					i++;
+			}
+			if (range < im.nr && im.ranges[range].address <= addr) {
+				struct dc_range *r = &im.ranges[range];
+
+				actual = r->flags;
+				if (addr == r->address && range)
+					assert(r[-1].address + r[-1].length < addr || r[-1].flags != actual);
+				if (addr == r->address && (actual & PE_PRESENT)) {
+					assert(task < dc.ntasks && tasks[task].src_addr == addr &&
+					       tasks[task].copy_len == r->length);
+					task++;
+				}
+				if (addr + PAGE_SIZE == r->address + r->length)
+					range++;
+			}
+			assert(actual == expected);
+		}
+		assert(i == w->nr);
+	}
+	assert(range == im.nr && task == dc.ntasks);
+	assert(w->counts.pages == 2 * (vma_entry_len(e) / PAGE_SIZE));
+	printf("%lu addresses, %lu reused, %u merged tasks, no classification differences\n",
+	       (unsigned long)(vma_entry_len(e) / PAGE_SIZE), (unsigned long)expected_reuse, task);
+	free(im.ranges);
+	free(dc.arena);
+}
+
+static void begin_walk(struct scan_worker *w, MmEntry *mm)
+{
+	struct early_cache *cache = early.cache;
+
+	memset(&early, 0, sizeof(early));
+	early.cache = cache;
+	early.item = w->item;
+	early.mm = mm;
+	prescan(w);
+	assert(!early.failed && !early.stopped && !early.full);
+}
+
+static void check_resize(struct scan_worker *w, MmEntry *mm)
+{
+	struct pstree_item *item = w->item;
+	VmaEntry *hint = mm->vmas[0], e;
+	struct vma_area area = { .e = &e, .scan_stable = true };
+	ThreadCoreEntry *tc = item->core[0]->thread_core;
+	RseqEntry rseq = { .rseq_abi_size = 32 };
+	u64 lo = hint->start, step = (u64)SCAN_PAGES * PAGE_SIZE, mid = lo + step;
+	u64 size = 1UL << 20;
+	uint64_t *sp = dmpi(item)->thread_sp;
+	unsigned int i;
+
+	hint->end = lo + 140 * size;
+	kdat.task_size = lo + 160 * size;
+	sp[0] = sp[1] = kdat.task_size - PAGE_SIZE;
+	memset(input, 0, sizeof(input));
+	input[0] = (struct page_region){ lo, mid - 3 * PAGE_SIZE, PAGE_IS_PRESENT };
+	input[1] = (struct page_region){ mid - 2 * PAGE_SIZE, mid + 5 * PAGE_SIZE, PAGE_IS_PRESENT | PAGE_IS_SOFT_DIRTY };
+	input[2] = (struct page_region){ mid + 5 * PAGE_SIZE, mid + step + PAGE_SIZE, PAGE_IS_PRESENT };
+	input[3] = (struct page_region){ mid + step + PAGE_SIZE, kdat.task_size, PAGE_IS_PRESENT | PAGE_IS_SOFT_DIRTY };
+	e = *hint;
+	begin_walk(w, mm);
+	compare_resize(w, &area, vma_entry_len(&e) / PAGE_SIZE);
+	assert(!early.l2_candidate_pages && !early.l2_hit_pages && !early.l2_unstable_pages);
+	for (i = 0; i < 2; i++) {
+		e.end = lo + (i ? 132 : 144) * size;
+		begin_walk(w, mm);
+		assert(!reusable(item, &area, hint));
+		compare_resize(w, &area, 2 * SCAN_PAGES);
+		assert(early.l2_candidate_pages == 2 * SCAN_PAGES && early.l2_hit_pages == 2 * SCAN_PAGES);
+		assert(!early.unsafe && !early.l2_unstable_pages && early.changed == (e.end - mid - step) / PAGE_SIZE);
+		assert(w->counts.present && w->counts.parent && w->counts.range_pages < w->counts.pages);
+	}
+	/* Each rejection must leave the next exact match available. */
+	for (i = 0; i < 10; i++) {
+		VmaEntry saved = e;
+
+		begin_walk(w, mm);
+		switch (i) {
+		case 0: area.scan_stable = false; break;
+		case 1: e.prot = PROT_READ; break;
+		case 2: sp[1] = e.end - 1; break;
+		case 3: rseq.rseq_abi_pointer = e.end - 32; tc->rseq_entry = &rseq; break;
+		case 4: dmpi(item)->thread_sp = NULL; break;
+		case 5: e.pgoff += PAGE_SIZE; break;
+		case 6: e.madv = 1; break;
+		case 7: e.flags |= MAP_NORESERVE; break;
+		case 8: e.status |= VMA_AREA_HEAP; break;
+		case 9: e.prot |= PROT_EXEC; break;
+		}
+		assert(!lookup(item, &area, true, lo, mid));
+		assert(early.unsafe == SCAN_PAGES && early.l2_candidate_pages == SCAN_PAGES);
+		assert(!early.l2_hit_pages && early.l2_unstable_pages == (i ? 0 : SCAN_PAGES));
+		e = saved;
+		area.scan_stable = true;
+		tc->rseq_entry = NULL;
+		dmpi(item)->thread_sp = sp;
+		sp[1] = sp[0];
+		assert(lookup(item, &area, true, mid, mid + step) == &early.cache->blocks[1]);
+		assert(early.next == 2 && early.l2_hit_pages == SCAN_PAGES);
+	}
+	begin_walk(w, mm);
+	assert(!lookup(item, &area, false, lo, mid));
+	item->pid->ns[0].virt++;
+	assert(!lookup(item, &area, true, lo, mid));
+	item->pid->ns[0].virt--;
+	assert(!early.next && !early.l2_candidate_pages);
+	e.start = mid;
+	assert(!lookup(item, &area, true, mid, mid + step) && !early.l2_candidate_pages);
+	e.start = lo;
+	begin_walk(w, mm);
+	assert(!lookup(item, &area, true, lo + PAGE_SIZE, mid + PAGE_SIZE));
+	assert(!early.l2_candidate_pages && early.changed == SCAN_PAGES);
+	assert(lookup(item, &area, true, mid, mid + step) == &early.cache->blocks[1]);
+	begin_walk(w, mm);
+	early.blocks = 1;
+	early.covered = SCAN_PAGES;
+	compare_resize(w, &area, SCAN_PAGES);
+	assert(early.l2_hit_pages == SCAN_PAGES && early.changed == (e.end - mid) / PAGE_SIZE);
+	hint->end = lo + 512 * PAGE_SIZE;
+	e.end = lo + 514 * PAGE_SIZE;
+	begin_walk(w, mm);
+	compare_resize(w, &area, 0);
+	assert(early.changed == 514 && !early.l2_candidate_pages);
+	/* Both halves start on the same boundaries, but the shared leading
+	 * block is only 257 pages. Exact block identity alone is insufficient. */
+	hint->end += PAGE_SIZE;
+	begin_walk(w, mm);
+	compare_resize(w, &area, 0);
+	assert(early.unsafe == 257 && early.changed == 257 && !early.l2_candidate_pages);
+	puts("L1 full/short, L2 growth/shrink, safety, PID, parent, cursor, partial and small blocks passed");
+}
+
+/* Optional Linux test. Only the private test process clears its own soft-dirty
+ * bits. The target range is quiescent between the two independent scans. */
+static void read_mapping(struct vma_area *vma, unsigned long addr, unsigned long len)
+{
+	VmaEntry *e = vma->e;
+	FILE *f = fopen("/proc/self/smaps", "r");
+	char line[1024], perms[5];
+	unsigned long lo, hi, off;
+	bool found = false;
+
+	assert(f);
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "%lx-%lx %4s %lx", &lo, &hi, perms, &off) == 4) {
+			found = lo == addr;
+			if (found) {
+				assert(hi == addr + len && perms[0] == 'r' && perms[3] == 'p');
+				*e = (VmaEntry){ .start = lo, .end = hi, .pgoff = off,
+						 .flags = MAP_PRIVATE | MAP_ANONYMOUS,
+						 .status = VMA_AREA_REGULAR | VMA_ANON_PRIVATE,
+						 .prot = PROT_READ | (perms[1] == 'w' ? PROT_WRITE : 0) };
+			}
+		} else if (found && !strncmp(line, "VmFlags:", 8)) {
+			printf("%s", line);
+			parse_vma_vmflags(line + 9, vma);
+			fclose(f);
+			return;
+		}
+	}
+	assert(0 && "test mapping not found");
+}
+
+static void real_resize(struct scan_worker *w, MmEntry *mm)
+{
+	const size_t mb = 1UL << 20, orig = 140 * mb, len = 150 * mb;
+	int rw = PROT_READ | PROT_WRITE, flags = MAP_PRIVATE | MAP_ANONYMOUS;
+	unsigned int i;
+
+	w->pmc.fd = open("/proc/self/pagemap", O_RDONLY);
+	assert(w->pmc.fd >= 0);
+	w->pmc.regs_max_len = ARRAY_SIZE(input);
+	w->pmc.map_len = SCAN_PAGES * sizeof(u64);
+	kdat.task_size = (unsigned long)-1;
+	for (i = 0; i < 4; i++) {
+		VmaEntry e;
+		struct vma_area old = { .e = mm->vmas[0] }, now = { .e = &e };
+		char *mem = mmap(NULL, len, PROT_NONE, flags, -1, 0), *base;
+		size_t current = (i == 0 || i == 2 ? 144 : 132) * mb;
+		int fd;
+
+		assert(mem != MAP_FAILED);
+		base = mem + PAGE_SIZE;
+		assert(!mprotect(base, orig, rw));
+		base[0] = base[64 * mb] = base[128 * mb] = 1;
+		fd = open("/proc/self/clear_refs", O_WRONLY);
+		assert(fd >= 0 && write(fd, "4", 1) == 1);
+		close(fd);
+		printf("case=%s before ", (const char *[]){ "grow", "shrink", "replace", "readonly" }[i]);
+		read_mapping(&old, (unsigned long)base, orig);
+		if (i == 2) {
+			assert(mmap(base, current, rw, flags | MAP_FIXED, -1, 0) == base);
+			base[0] = 3;
+		} else if (!i) {
+			assert(!mprotect(base + orig, current - orig, rw));
+		} else {
+			assert(!munmap(base + current, orig - current));
+		}
+		base[64 * mb - PAGE_SIZE] = base[64 * mb] = base[current - PAGE_SIZE] = 2;
+		if (i == 3)
+			assert(!mprotect(base, current, PROT_READ));
+		begin_walk(w, mm);
+		read_mapping(&now, (unsigned long)base, current);
+		assert(early.blocks == 3 && old.e->start == e.start && old.e->end != e.end);
+		if (i == 2)
+			assert(!now.scan_stable);
+		if (i == 3)
+			assert(e.prot != old.e->prot);
+		compare_resize(w, &now, i < 2 && now.scan_stable ? 2 * SCAN_PAGES : 0);
+		assert(early.l2_candidate_pages == 2 * SCAN_PAGES);
+		assert(early.l2_unstable_pages == (now.scan_stable ? 0 : 2 * SCAN_PAGES));
+		assert(early.unsafe + early.l2_hit_pages == early.l2_candidate_pages);
+		printf("stable=%d candidates=%llu hits=%llu unstable=%llu unsafe=%llu unmatched=%llu\n",
+		       now.scan_stable, early.l2_candidate_pages, early.l2_hit_pages, early.l2_unstable_pages,
+		       early.unsafe, early.changed);
+		assert(!munmap(mem, len));
+	}
+	close(w->pmc.fd);
+}
+
+static void check_early(struct scan_worker *w, bool real)
 {
 	struct pstree_item *item = w->item;
 	struct pid pid = { .real = 12, .ns = { { .virt = 12 } } };
@@ -252,12 +535,16 @@ static void check_early(struct scan_worker *w)
 		check_partial(w, &vma, mid);
 	}
 	check_stop(w, &vma, mid);
+	assert(!early.l2_candidate_pages && !early.l2_hit_pages && !early.l2_unstable_pages);
+	check_resize(w, &mm);
+	if (real)
+		real_resize(w, &mm);
 	puts("32 worker stops including a partial block, read failure and 3 invalid walk ends passed");
 	free(early.cache);
 	puts("Prescan consumption, empty coverage, invalidation, capacity and cancellation passed");
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
 	static struct scan_worker w;
 	struct page_region regs[128];
@@ -303,7 +590,8 @@ int main(void)
 	}
 	assert(fills > 128);
 	assert(!pthread_mutex_init(&w.lock, NULL));
-	check_early(&w);
+	assert(argc == 1 || (argc == 2 && !strcmp(argv[1], "--real")));
+	check_early(&w, argc == 2);
 	pthread_mutex_destroy(&w.lock);
 	free(item);
 	puts("Range classification matches per-page oracle");

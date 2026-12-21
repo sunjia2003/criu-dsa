@@ -19,6 +19,7 @@ EDGES = ("frozen", "entry", "ready", "submit", "thaw")
 EDGE_COUNTS = ("range_pages", "regions", "pread_pages")
 EARLY_COUNTS = ("covered", "reused", "rescan", "early_regions", "early_blocks", "unmatched", "unsafe",
                 "full", "stopped", "early_error")
+L2_COUNTS = ("l2_candidate_pages", "l2_hit_pages", "l2_unstable_pages")
 EARLY_FIELDS = EARLY_COUNTS + ("early_cpu", "early_begin", "early_end", "reason",
                                "read_begin", "read_end", "net_begin", "net_end")
 
@@ -88,6 +89,11 @@ def check_edges(row):
     if any(row[k] < 0 for k in EARLY_COUNTS) or row["reused"] > row["covered"] or (
             row["rescan"] + row["reused"] != row["scan_pages"]):
         raise ValueError("invalid prescan coverage")
+    if "l2_candidate_pages" in row:
+        candidates, hits, unstable = (row[k] for k in L2_COUNTS)
+        if not (0 <= hits <= row["reused"] and 0 <= unstable <= candidates - hits <= row["unsafe"]
+                and candidates <= row["covered"] and (row["incremental"] or not candidates)):
+            raise ValueError("invalid second-level coverage")
     if row["early_begin"]:
         if not row["incremental"] or row["early_cpu"] < 0 or not (
                 row["frozen"] <= row["early_begin"] <= row["early_end"] <= row["entry"]):
@@ -163,6 +169,9 @@ def rows(log):
                  for k, v in (token.split("=", 1) for token in parts)}
         if len(entry) != len(parts):
             raise ValueError(f"duplicate field in {name}")
+        if any(k in entry for k in L2_COUNTS) and (
+                name != "DSA_SCAN_EARLY" or not all(k in entry for k in L2_COUNTS)):
+            raise ValueError("misplaced or incomplete second-level counts")
         if name == "DSA_SCAN_EARLY":
             if pending or workers or early or edges or not all(k in entry for k in EARLY_FIELDS):
                 raise ValueError("misplaced or incomplete prescan record")
@@ -255,6 +264,8 @@ def summarize(group):
                                              "batch_max", "wqs")})
         if "early_begin" in first:
             counts.extend(EARLY_COUNTS)
+            if "l2_candidate_pages" in first:
+                counts.extend(L2_COUNTS)
             result["prescan_reasons"] = sorted({r["reason"] for r in group})
         for label, start, end in (("freeze", "frozen", "thaw"), ("to_entry", "frozen", "entry"),
                                   ("entry_to_ready", "entry", "ready"), ("to_ready", "frozen", "ready")):
@@ -290,6 +301,7 @@ def main():
                         help="reject records with a missing or different smaps prefetch setting")
     parser.add_argument("--expect-scan-workers", type=int, choices=range(9),
                         help="require this many configured and active host scan workers (0 requires serial scan)")
+    parser.add_argument("--expect-l2", action="store_true", help="require R3 second-level counters")
     parser.add_argument("logs", nargs="+", type=argparse.FileType("r", errors="replace"))
     args = parser.parse_args()
     groups = defaultdict(list)
@@ -298,6 +310,8 @@ def main():
         if not records:
             parser.error("no successful dumps in " + log.name)
         for r in records:
+            if args.expect_l2 and "l2_candidate_pages" not in r:
+                parser.error(f"{log.name}: missing R3 counters")
             expected = args.expect_scan_workers
             if expected is not None and (r.get("scan_workers") != expected or r.get("scan_active") != expected):
                 parser.error(f"{log.name}: expected {expected} scan workers, "
@@ -308,7 +322,7 @@ def main():
             keys = ("mode", "incremental", "fallback", "batch", "window", "move_max", "batch_max", "wqs",
                     "smaps_prefetch") + SCAN_GROUP
             groups[tuple(r.get(k) for k in keys), "prefault_ns" in r,
-                   "phase_timing" in r, "early_begin" in r].append(r)
+                   "phase_timing" in r, "early_begin" in r, "l2_candidate_pages" in r].append(r)
     print(json.dumps([summarize(group) for group in groups.values()], indent=2))
 
 
