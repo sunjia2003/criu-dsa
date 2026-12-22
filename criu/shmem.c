@@ -776,7 +776,8 @@ static int copy_one_shmem(int fd, void *addr, struct shmem_info *si, unsigned lo
 	unsigned char flags[512];
 	int parent = check_parent_page_xfer(CR_FD_SHMEM_PAGEMAP, si->shmid);
 
-	if (parent < 0 || dc_new_image(CR_FD_SHMEM_PAGEMAP, si->shmid, &im))
+	if (parent < 0 || dc_new_image(CR_FD_SHMEM_PAGEMAP, si->shmid, &im) ||
+	    (nrpages && (nrpages > UINT64_MAX / PAGE_SIZE || dc_track_vma(im, 0, (u64)nrpages * PAGE_SIZE))))
 		return -1;
 	for (first = 0; first < nrpages; first += sizeof(flags)) {
 		unsigned long i, n = min(nrpages - first, sizeof(flags));

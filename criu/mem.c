@@ -593,6 +593,8 @@ static int generate_vma_iovs(struct pstree_item *item, struct vma_area *vma, str
 		const u32 special = VMA_AREA_AIORING | VMA_AREA_SHSTK | VMA_AREA_VDSO | VMA_AREA_VSYSCALL |
 				    VMA_AREA_GUARD | VMA_EXT_PLUGIN;
 
+		if (dc_track_vma(im, vma->e->start, vma->e->end))
+			return -1;
 		/* Small mappings are cheaper to scan in the host's pagemap cache. */
 		if (dc_scan_stats.workers && vma_area_len(vma) >= 512UL * PAGE_SIZE &&
 		    vma_area_is(vma, VMA_AREA_REGULAR) &&

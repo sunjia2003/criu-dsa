@@ -29,6 +29,7 @@
 #include "pstree.h"
 #include "log.h"
 #include "dsa-copy.h"
+#include "dsa-inmem.h"
 #include "smaps-prefetch.h"
 #include "dsa-scan.h"
 
@@ -39,17 +40,19 @@ struct dc_range {
 	u32 length, flags;
 };
 
+struct dc_vma {
+	u64 start, end;
+};
+
 struct dc_image {
 	struct dc_image *next;
 	struct dc_range *ranges;
+	struct dc_vma *vmas;
+	size_t nr_vmas, cap_vmas;
 	unsigned long id;
 	int type;
 	enum dc_phase origin;
 	u32 nr, capacity, first, offset, length;
-};
-
-struct dc_identity {
-	u64 proc, device, inode;
 };
 
 static struct {
@@ -58,6 +61,8 @@ static struct {
 	void *arena;
 	struct dc_config cfg;
 	struct dc_result result;
+	struct dc_memory memory;
+	struct dc_identity parent, current;
 	struct dc_image *head, *tail;
 	u32 cursor, ntasks;
 	u64 limit, next, written, parent_bytes;
@@ -423,6 +428,8 @@ static int begin_generation(void)
 		dc.incremental = parent >= 0 && !identity(parent, &current) &&
 				 pread(dc.state, &saved, sizeof(saved), 0) == sizeof(saved) &&
 				 !memcmp(&saved, &current, sizeof(saved));
+		if (dc.incremental)
+			dc.parent = current;
 		if (parent >= 0)
 			close(parent);
 		if (!dc.incremental) {
@@ -446,7 +453,12 @@ int dc_begin(pid_t pid)
 {
 	u64 start = dc_now();
 	const char *mode = getenv("CRIU_DSA_COPY"), *batch = getenv("CRIU_DSA_BATCH");
+	const char *layout = getenv("CRIU_DSA_INMEM"), *dir = getenv("CRIU_DSA_INMEM_DIR");
 
+	if (((layout && strcmp(layout, "off")) || dir) && ((!mode && !batch) || (mode && !strcmp(mode, "0")))) {
+		pr_err("CRIU_DSA_INMEM requires Shared Buffer capture\n");
+		return -1;
+	}
 	if (!mode && !batch)
 		return smaps_prefetch_configure(false) ?: dc_scan_configure(false);
 	if (!mode)
@@ -483,6 +495,10 @@ int dc_begin(pid_t pid)
 	}
 	if (dc_copying) {
 #if defined(__x86_64__) && !defined(__ILP32__)
+		if (dc_memory_open(&dc.memory, layout, dir)) {
+			pr_perror("Cannot open CRIU_DSA_INMEM store (off, sparse or packed)");
+			return -1;
+		}
 		if (!dc.cpu && discover(&dc.cfg))
 			return -1;
 		if (prepare_arena()) {
@@ -522,6 +538,30 @@ int dc_new_image(int type, unsigned long id, struct dc_image **out)
 	else
 		dc.head = im;
 	dc.tail = *out = im;
+	return 0;
+}
+
+/* Retain real VMA boundaries independently of cross-VMA WD coalescing. */
+int dc_track_vma(struct dc_image *im, u64 start, u64 end)
+{
+	if (!dc.memory.layout)
+		return 0;
+	if (start >= end || ((start | end) & (PAGE_SIZE - 1)) ||
+	    (im->nr_vmas && im->vmas[im->nr_vmas - 1].end > start))
+		return -1;
+	if (im->nr_vmas == im->cap_vmas) {
+		size_t cap = im->cap_vmas ? im->cap_vmas * 2 : 64;
+		void *p;
+
+		if (cap < im->cap_vmas || cap > SIZE_MAX / sizeof(*im->vmas))
+			return -1;
+		p = realloc(im->vmas, cap * sizeof(*im->vmas));
+		if (!p)
+			return -1;
+		im->vmas = p;
+		im->cap_vmas = cap;
+	}
+	im->vmas[im->nr_vmas++] = (struct dc_vma){ start, end };
 	return 0;
 }
 
@@ -850,12 +890,33 @@ out:
 	return ret;
 }
 
+static int publish_inventory(int dir)
+{
+	int parent, ret;
+
+	/* Commit the inventory last. Sync both the contents and the name of
+	 * the generation directory before reporting publication. */
+	parent = open(".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+	if (parent < 0)
+		return -1;
+	ret = fsync(parent);
+	if (close(parent) || ret || fsync(dir) || renameat(dir, DC_PENDING, dir, "inventory.img") || fsync(dir))
+		return -1;
+	parent = openat(dir, "..", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
+	if (parent < 0)
+		return -1;
+	ret = fsync(parent);
+	if (close(parent) || ret || identity(dir, &dc.current) ||
+	    pwrite(dc.state, &dc.current, sizeof(dc.current), 0) != sizeof(dc.current))
+		return -1;
+	dc.published = dc_now();
+	return 0;
+}
+
 int dc_publish(void)
 {
-	struct dc_identity current;
 	struct dc_image *im;
-	int dir = get_service_fd(IMG_FD_OFF), parent;
-	int ret;
+	int dir = get_service_fd(IMG_FD_OFF);
 
 	if (!dc.thaw || dc.thaw < dc.frozen || !dc.frozen || dc.invalid ||
 	    (dc_copying && dc.next - DC_DATA_OFFSET != dc.result.bytes))
@@ -869,31 +930,102 @@ int dc_publish(void)
 	dc_switch(DC_FINISH);
 	if (!dc.stats || dc.written != dc.result.bytes || bfd_flush_images() || sync_helper_images(dir) || sync_files())
 		goto fail;
-	/* Commit the inventory last. Sync both the contents and the name of
-	 * the generation directory before reporting publication. */
-	parent = open(".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
-	if (parent < 0)
+	if (publish_inventory(dir))
 		goto fail;
-	ret = fsync(parent);
-	if (close(parent) || ret || fsync(dir) || renameat(dir, DC_PENDING, dir, "inventory.img") || fsync(dir))
-		goto fail;
-	parent = openat(dir, "..", O_DIRECTORY | O_RDONLY | O_CLOEXEC);
-	if (parent < 0)
-		goto fail;
-	ret = fsync(parent);
-	if (close(parent) || ret || identity(dir, &current) ||
-	    pwrite(dc.state, &current, sizeof(current), 0) != sizeof(current))
-		goto fail;
-	dc.published = dc_now();
 	return 0;
 fail:
 	pr_err("DSA-Copy publication failed, generation invalidated\n");
 	return -1;
 }
 
-void dc_abort(void)
+/* Reuse exactly the published pagemap and captured bytes. An adjacent range
+ * can cross several VMAs. Parent entries consume no Shared Buffer space. */
+static int stage_memory_image(struct dc_image *im)
 {
-	int dir = get_service_fd(IMG_FD_OFF);
+	u64 used = 0;
+	size_t j = 0;
+	u32 i;
+
+	if (im->offset < DC_DATA_OFFSET || (u64)im->offset + im->length > dc.next)
+		goto invalid;
+	for (i = 0; i < im->nr; i++) {
+		const struct dc_range *r = &im->ranges[i];
+		u64 pos = r->address, end = pos + r->length;
+		bool present = r->flags & PE_PRESENT;
+
+		if (end <= pos || (r->flags != PE_PARENT && (r->flags & ~PE_LAZY) != PE_PRESENT))
+			goto invalid;
+		while (pos < end) {
+			struct dc_extent e = { .type = im->type, .id = im->id, .start = pos };
+			const void *data = NULL;
+
+			while (j < im->nr_vmas && im->vmas[j].end <= pos)
+				j++;
+			if (j == im->nr_vmas || im->vmas[j].start > pos)
+				goto invalid;
+			e.base = im->vmas[j].start;
+			e.limit = im->vmas[j].end;
+			e.end = end < e.limit ? end : e.limit;
+			if (present) {
+				if (e.end - pos > im->length - used)
+					goto invalid;
+				data = dc.arena + im->offset + used;
+				used += e.end - pos;
+			}
+			if (dc_memory_add(&dc.memory, e, data))
+				return -1;
+			pos = e.end;
+		}
+	}
+	if (used == im->length)
+		return 0;
+invalid:
+	errno = EINVAL;
+	return -1;
+}
+
+static int update_memory(void)
+{
+	struct dc_memory *m = &dc.memory;
+	struct dc_image *im;
+	u64 begin, end;
+
+	if (!m->layout)
+		return 0;
+	begin = dc_now();
+	if (!dc.published || begin < dc.published) {
+		errno = EINVAL;
+		goto fail;
+	}
+	for (im = dc.head; im; im = im->next)
+		if (stage_memory_image(im))
+			goto fail;
+	if (dc_memory_update(m, dc.incremental ? &dc.parent : NULL, &dc.current))
+		goto fail;
+	end = dc_now();
+	pr_msg("DSA_INMEM layout=%s disk_published_ns=%llu begin_ns=%llu end_ns=%llu update_ns=%llu "
+	       "bytes=%llu present=%llu parent=%llu moved=%llu inserted=%llu removed=%llu\n",
+	       m->layout == DC_MEM_PACKED ? "packed" : "sparse", (unsigned long long)dc.published,
+	       (unsigned long long)begin, (unsigned long long)end, (unsigned long long)(end - begin),
+	       (unsigned long long)m->total, (unsigned long long)m->present, (unsigned long long)m->inherited,
+	       (unsigned long long)m->moved, (unsigned long long)m->inserted, (unsigned long long)m->removed);
+	return 0;
+fail:
+	/* Disk is already committed. Keep its inventory and force a fresh full
+	 * capture instead of building on a missing or partial memory copy. */
+	pr_perror("DSA memory update failed after disk publication");
+	if (ftruncate(dc.state, 0))
+		pr_perror("Cannot invalidate DSA-Copy generation");
+	return -1;
+}
+
+int dc_complete(int error)
+{
+	int dir;
+
+	if (!error)
+		return update_memory();
+	dir = get_service_fd(IMG_FD_OFF);
 
 	if (dc.staged) {
 		if (ftruncate(dc.state, 0))
@@ -905,6 +1037,7 @@ void dc_abort(void)
 		if (fsync(dir))
 			pr_perror("Cannot sync failed generation");
 	}
+	return error;
 }
 
 static void report(void)
@@ -977,6 +1110,7 @@ int dc_finish(int ret)
 
 		dc.head = im->next;
 		free(im->ranges);
+		free(im->vmas);
 		free(im);
 	}
 	while (files) {
@@ -986,6 +1120,7 @@ int dc_finish(int ret)
 		close(f->fd);
 		free(f);
 	}
+	dc_memory_close(&dc.memory);
 	if (dc.arena)
 		munmap(dc.arena, DC_ARENA_BYTES);
 	if (dc.fd >= 0)

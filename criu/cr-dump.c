@@ -2015,8 +2015,8 @@ static int cr_dump_finish(int ret)
 		if (post_dump_ret && WIFEXITED(post_dump_ret))
 			post_dump_ret = WEXITSTATUS(post_dump_ret);
 	}
-	if (dc_enabled && (ret || post_dump_ret))
-		dc_abort();
+	if (dc_enabled)
+		ret = dc_complete(ret ?: post_dump_ret);
 	close_image_dir();
 
 	if (ret || post_dump_ret) {
