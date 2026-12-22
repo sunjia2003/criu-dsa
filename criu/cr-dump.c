@@ -133,6 +133,7 @@ int collect_mappings(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap
 	pr_info("----------------------------------------\n");
 
 	ret = parse_smaps(pid, vma_area_list, dump_file);
+	DC_MARK(parse_end);
 	if (ret < 0)
 		goto err;
 
@@ -146,7 +147,9 @@ int collect_mappings(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap
 	 * Also, we don't need to dump them during pre-dump.
 	 */
 	if (dump_file) {
+		DC_MARK(guards_begin);
 		ret = collect_madv_guards(pid, vma_area_list);
+		DC_MARK(guards_end);
 		if (ret < 0) {
 			pr_err("Collect MADV_GUARD_INSTALL pages (pid: %d) failed with %d\n", pid, ret);
 			goto err;
@@ -1437,13 +1440,22 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 		 */
 		return 0;
 
+	if (dc_front_active()) {
+		dc_scan_stats.front.scan_pid = pid;
+		DC_MARK(task_begin);
+	}
 	pr_info("Obtaining task stat ... \n");
 	ret = parse_pid_stat(pid, &pps_buf);
+	DC_MARK(stat_end);
 	if (ret < 0)
 		goto err;
 
 	dc_switch(DC_VMA);
+	DC_MARK_CPU(mappings_begin);
 	ret = collect_mappings(pid, &vmas, dump_filemap);
+	DC_MARK_CPU(mappings_end);
+	if (dc_front_active())
+		dc_scan_stats.front.vmas = vmas.nr;
 	dc_switch(DC_CONTEXT);
 	if (ret) {
 		pr_err("Collect mappings (pid: %d) failed with %d\n", pid, ret);
@@ -1456,15 +1468,19 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 			goto err;
 
 		ret = collect_fds(pid, &dfds);
+		DC_MARK(fds_end);
 		if (ret) {
 			pr_err("Collect fds (pid: %d) failed with %d\n", pid, ret);
 			goto err;
 		}
 
+		if (dc_front_active())
+			dc_scan_stats.front.fds = dfds->nr_fds;
 		parasite_ensure_args_size(drain_fds_size(dfds));
 	}
 
 	ret = parse_posix_timers(pid, &proc_args);
+	DC_MARK(timers_end);
 	if (ret < 0) {
 		pr_err("Can't read posix timers file (pid: %d)\n", pid);
 		goto err;
@@ -1473,19 +1489,24 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 	parasite_ensure_args_size(posix_timers_dump_size(proc_args.timer_n));
 
 	ret = dump_task_signals(pid, item);
+	DC_MARK(signals_end);
 	if (ret) {
 		pr_err("Dump %d signals failed %d\n", pid, ret);
 		goto err;
 	}
 
+	DC_MARK_CPU(early_stop_begin);
 	dc_scan_early_stop();
+	DC_MARK_CPU(early_stop_end);
 	ret = dump_task_rseq(pid, item);
+	DC_MARK(rseq_end);
 	if (ret) {
 		pr_err("Dump %d rseq failed %d\n", pid, ret);
 		goto err;
 	}
 
 	parasite_ctl = parasite_infect_seized(pid, item, &vmas);
+	DC_MARK_CPU(infect_end);
 	if (!parasite_ctl) {
 		pr_err("Can't infect (pid: %d) with parasite\n", pid);
 		goto err;
@@ -1507,21 +1528,27 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 
 		if (install_service_fd(CR_PROC_FD_OFF, pfd) < 0)
 			goto err_cure;
+		if (dc_front_active())
+			dc_scan_stats.front.proc_fd_used = 1;
+		DC_MARK(proc_fd_end);
 	}
 
 	ret = parasite_fixup_vdso(parasite_ctl, pid, &vmas);
+	DC_MARK(vdso_end);
 	if (ret) {
 		pr_err("Can't fixup vdso VMAs (pid: %d)\n", pid);
 		goto err_cure;
 	}
 
 	ret = parasite_collect_aios(parasite_ctl, &vmas); /* FIXME -- merge with above */
+	DC_MARK(aio_end);
 	if (ret) {
 		pr_err("Failed to check aio rings (pid: %d)\n", pid);
 		goto err_cure;
 	}
 
 	ret = parasite_dump_misc_seized(parasite_ctl, &misc);
+	DC_MARK(misc_end);
 	if (ret) {
 		pr_err("Can't dump misc (pid: %d)\n", pid);
 		goto err_cure;
@@ -1541,10 +1568,12 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 	}
 
 	cr_imgset = cr_task_imgset_open(vpid(item), O_DUMP);
+	DC_MARK(img_open_end);
 	if (!cr_imgset)
 		goto err_cure;
 
 	ret = dump_task_ids(item, cr_imgset);
+	DC_MARK(task_ids_end);
 	if (ret) {
 		pr_err("Dump ids (pid: %d) failed with %d\n", pid, ret);
 		goto err_cure;
@@ -1552,11 +1581,13 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 
 	if (dfds) {
 		ret = dump_task_files_seized(parasite_ctl, item, dfds);
+		DC_MARK_CPU(files_end);
 		if (ret) {
 			pr_err("Dump files (pid: %d) failed with %d\n", pid, ret);
 			goto err_cure;
 		}
 		ret = flush_eventpoll_dinfo_queue();
+		DC_MARK(eventpoll_end);
 		if (ret) {
 			pr_err("Dump eventpoll (pid: %d) failed with %d\n", pid, ret);
 			goto err_cure;
@@ -1569,6 +1600,7 @@ static int dump_one_task(struct pstree_item *item, InventoryEntry *parent_ie)
 	mdc.parent_ie = parent_ie;
 
 	dc_switch(DC_FROZEN_OTHER);
+	DC_MARK(pages_begin);
 	ret = parasite_dump_pages_seized(item, &vmas, &mdc, parasite_ctl);
 	dc_switch(DC_CONTEXT);
 	if (ret)
@@ -2116,37 +2148,56 @@ int cr_dump_tasks(pid_t pid)
 
 	if (collect_pstree())
 		goto err;
+	DC_MARK(pstree_end);
+	if (dc_front_active()) {
+		for_each_pstree_item(item) {
+			dc_scan_stats.front.process_count++;
+			dc_scan_stats.front.thread_count += item->nr_threads;
+		}
+	}
 
 	if (checkpoint_devices())
 		goto err;
+	DC_MARK(devices_end);
 
 	if (collect_pstree_ids())
 		goto err;
+	DC_MARK(ids_end);
 
 	if (network_lock())
 		goto err;
+	DC_MARK(lock_end);
 
 	if (rpc_query_external_files())
 		goto err;
+	DC_MARK(external_end);
 
 	if (collect_file_locks())
 		goto err;
+	DC_MARK(locks_end);
 
+	DC_MARK_CPU(ns_begin);
 	if (collect_namespaces(true) < 0)
 		goto err;
+	DC_MARK_CPU(ns_end);
 
 	glob_imgset = cr_glob_imgset_open(O_DUMP);
 	if (!glob_imgset)
 		goto err;
+	DC_MARK(global_end);
 
 	if (seccomp_collect_dump_filters() < 0)
 		goto err;
+	DC_MARK(seccomp_end);
 
 	if (collect_and_suspend_lsm() < 0)
 		goto err;
+	DC_MARK(lsm_end);
 
 	for_each_pstree_item(item) {
 		dc_switch(DC_CONTEXT);
+		if (dc_front_active() && item->pid->state == TASK_DEAD)
+			dc_scan_stats.front.skipped_tasks++;
 		if (dump_one_task(item, parent_ie))
 			goto err;
 	}

@@ -1122,7 +1122,7 @@ int dc_memory_update(struct dc_memory *m, const struct dc_identity *parent, cons
 
 /* Describe the immutable capture without borrowing any backing from the
  * service. Sort once here since private and shmem IDs can be interleaved. */
-int dc_stage(struct dc_memory *m, void *arena, uint64_t off, uint64_t bytes)
+int dc_stage(struct dc_memory *m, void *arena, uint64_t off, uint64_t bytes, struct dc_post_stats *post)
 {
 	struct dc_meta *h = arena + off;
 	struct dc_extent *cov = (void *)(h + 1);
@@ -1131,8 +1131,14 @@ int dc_stage(struct dc_memory *m, void *arena, uint64_t off, uint64_t bytes)
 
 	if (!off || off > DC_MS_END - sizeof(*h))
 		return invalid(ENOSPC);
+	if (post) {
+		post->runs_before_sort = m->nr;
+		post->sort_begin_ns = clock_ns();
+	}
 	if (m->nr)
 		qsort(m->runs, m->nr, sizeof(*m->runs), run_cmp);
+	if (post)
+		post->sort_end_ns = clock_ns();
 	for (i = 0; i < m->nr; i++) {
 		struct dc_extent e = m->runs[i].e;
 		struct dc_extent *p = nr ? cov + nr - 1 : NULL;
@@ -1159,6 +1165,8 @@ int dc_stage(struct dc_memory *m, void *arena, uint64_t off, uint64_t bytes)
 		return invalid(EINVAL);
 	h->present_bytes = present;
 	h->coverage_count = nr;
+	if (post)
+		post->coverage_end_ns = clock_ns();
 	ranges = (void *)(cov + nr);
 	h->ranges_offset = (char *)ranges - (char *)arena;
 	h->range_count = 0;
@@ -1177,6 +1185,8 @@ int dc_stage(struct dc_memory *m, void *arena, uint64_t off, uint64_t bytes)
 		last = ranges + h->range_count++;
 		*last = (struct dc_update_range){ e->type, e->id, e->start, e->offset, e->end - e->start };
 	}
+	if (post)
+		post->ranges_end_ns = clock_ns();
 	h->meta_bytes = h->ranges_offset - off + h->range_count * sizeof(*ranges);
 	return 0;
 }

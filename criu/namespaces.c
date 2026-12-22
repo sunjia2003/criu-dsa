@@ -29,6 +29,7 @@
 #include "fdstore.h"
 #include "kerndat.h"
 #include "smaps-prefetch.h"
+#include "dsa-scan.h"
 #include "util-caps.h"
 #include "filesystems.h"
 
@@ -1689,21 +1690,29 @@ int collect_namespaces(bool for_dump)
 	int ret;
 
 	ret = collect_user_namespaces(for_dump);
+	DC_MARK(user_ns_end);
 	if (ret < 0)
 		return ret;
 
 	ret = collect_mnt_namespaces(for_dump);
+	DC_MARK(mnt_ns_end);
 	if (ret < 0)
 		return ret;
 
-	if (for_dump && smaps_prefetch_start())
-		return -1;
+	if (for_dump) {
+		DC_MARK(prefetch_begin);
+		if (smaps_prefetch_start())
+			return -1;
+		DC_MARK(prefetch_end);
+	}
 	ret = collect_net_namespaces(for_dump);
+	DC_MARK(net_ns_end);
 	smaps_prefetch_network_done();
 	if (ret < 0)
 		return ret;
 
 	ret = collect_pid_namespaces(for_dump);
+	DC_MARK(pid_ns_end);
 	if (ret < 0)
 		return ret;
 

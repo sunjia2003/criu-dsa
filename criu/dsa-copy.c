@@ -1,4 +1,5 @@
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -62,6 +63,8 @@ static struct {
 	struct dc_config cfg;
 	struct dc_result result;
 	struct dc_memory memory;
+	struct dc_post_stats post;
+	struct rusage front_begin;
 	struct dc_key key;
 	struct dc_meta *meta;
 	bool resident;
@@ -108,10 +111,45 @@ void dc_check_native(u64 usec)
 	dc.native_us = usec;
 }
 
+u64 dc_thread_now(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
+		return 0;
+	return ts.tv_sec * 1000000000ULL + ts.tv_nsec;
+}
+
+static u64 timeval_ns(struct timeval tv)
+{
+	return tv.tv_sec * 1000000000ULL + tv.tv_usec * 1000;
+}
+
+void dc_front_end(void)
+{
+	struct dc_front_stats *f = &dc_scan_stats.front;
+	struct rusage end;
+
+	f->entry_cpu_ns = dc_thread_now();
+	if (getrusage(RUSAGE_THREAD, &end)) {
+		dc.invalid = true;
+		return;
+	}
+	f->front_user_ns = timeval_ns(end.ru_utime) - timeval_ns(dc.front_begin.ru_utime);
+	f->front_sys_ns = timeval_ns(end.ru_stime) - timeval_ns(dc.front_begin.ru_stime);
+	f->front_nvcsw = end.ru_nvcsw - dc.front_begin.ru_nvcsw;
+	f->front_nivcsw = end.ru_nivcsw - dc.front_begin.ru_nivcsw;
+}
+
 u64 dc_freeze(bool enter)
 {
 	if (enter) {
 		dc.frozen = dc_now();
+		if (dc_scan_stats.trace) {
+			dc_scan_stats.front.frozen_cpu_ns = dc_thread_now();
+			if (getrusage(RUSAGE_THREAD, &dc.front_begin))
+				dc.invalid = true;
+		}
 		account(DC_CONTEXT, dc.frozen);
 	} else {
 		dc.thaw = dc_now();
@@ -518,6 +556,7 @@ int dc_begin(pid_t pid)
 	if (dc_copying) {
 #if defined(__x86_64__) && !defined(__ILP32__)
 		dc.resident = service && !strcmp(service, "1");
+		dc_scan_stats.trace = dc.resident && dc_scan_stats.fixed_edges;
 		if (dc.resident) {
 			dc.memory.layout = !strcmp(layout, "packed") ? DC_MEM_PACKED : DC_MEM_SPARSE;
 			dc.memory.dir = -1;
@@ -837,6 +876,7 @@ static int write_page_data(int fd, void *buf, u64 length)
 {
 	struct cr_statx st = {};
 	bool direct = opts.image_io_mode == IMAGE_IO_DIRECT;
+	u64 start = 0;
 	off_t off = lseek(fd, 0, SEEK_CUR);
 	int flags = fcntl(fd, F_GETFL);
 
@@ -854,6 +894,8 @@ static int write_page_data(int fd, void *buf, u64 length)
 			st.stx_dio_mem_align, st.stx_dio_offset_align);
 	}
 	dc_switch(DC_PAGES);
+	if (dc_scan_stats.trace)
+		start = dc_now();
 	while (length) {
 		size_t chunk = length > (4U << 20) ? (4U << 20) : length;
 		ssize_t written;
@@ -872,10 +914,19 @@ static int write_page_data(int fd, void *buf, u64 length)
 		off += written;
 		buf += written;
 	}
+	if (dc_scan_stats.trace) {
+		u64 now = dc_now();
+
+		dc.post.page_write_ns += now - start;
+		dc.post.page_bytes += off;
+		start = now;
+	}
 	if (fsync(fd)) {
 		pr_perror("DSA-Copy pages fsync failed");
 		return -1;
 	}
+	if (dc_scan_stats.trace)
+		dc.post.page_sync_ns += dc_now() - start;
 	dc_switch(DC_FINISH);
 	dc.written += off;
 	return 0;
@@ -953,7 +1004,9 @@ static int describe_capture(void)
 	for (im = dc.head; im; im = im->next)
 		if (stage_memory_image(im))
 			return -1;
-	if (dc_stage(&dc.memory, dc.arena, dc.limit, dc.result.bytes))
+	if (dc_scan_stats.trace)
+		dc.post.walk_end_ns = dc_now();
+	if (dc_stage(&dc.memory, dc.arena, dc.limit, dc.result.bytes, dc_scan_stats.trace ? &dc.post : NULL))
 		return -1;
 	h->stage_end_ns = dc_now();
 	return 0;
@@ -969,15 +1022,24 @@ int dc_publish(void)
 		goto fail;
 	if (dc.resident && describe_capture())
 		goto fail;
-	for (im = dc.head; im; im = im->next)
+	for (im = dc.head; im; im = im->next) {
+		u64 start = dc_scan_stats.trace ? dc_now() : 0;
+
 		if (write_image(im))
 			goto fail;
+		if (dc_scan_stats.trace)
+			dc.post.image_ns += dc_now() - start;
+	}
+	if (dc_scan_stats.trace)
+		dc.post.images_end_ns = dc_now();
 	/* Include stats-dump in the same barrier, even when -W differs from -D. */
 	dc_switch(DC_METADATA);
 	write_stats(DUMP_STATS);
 	dc_switch(DC_FINISH);
 	if (!dc.stats || dc.written != dc.result.bytes || bfd_flush_images() || sync_helper_images(dir) || sync_files())
 		goto fail;
+	if (dc_scan_stats.trace)
+		dc.post.sync_end_ns = dc_now();
 	if (publish_inventory(dir))
 		goto fail;
 	return 0;
@@ -1123,6 +1185,20 @@ static void report(void)
 	}
 	/* Both source prefault and CPU copy are exclusive of F and J. */
 	sum += dc.result.cpu_ns + dc.result.prefault_ns;
+	if (dc_scan_stats.trace) {
+#define DC_LABEL(name) " " #name "=%llu"
+#define DC_PRE(name) , dc_scan_stats.front.name
+#define DC_POST(name) , (unsigned long long)dc.post.name
+		pr_msg("DSA_PRE_SCAN generation=%llu epoch=%llu dump_pid=%d" DC_PRE_FIELDS(DC_LABEL) "\n",
+		       (unsigned long long)dc.key.generation, (unsigned long long)dc.key.epoch,
+		       dc.host DC_PRE_FIELDS(DC_PRE));
+		pr_msg("DSA_POST_THAW generation=%llu epoch=%llu dump_pid=%d" DC_POST_FIELDS(DC_LABEL) "\n",
+		       (unsigned long long)dc.key.generation, (unsigned long long)dc.key.epoch,
+		       dc.host DC_POST_FIELDS(DC_POST));
+#undef DC_LABEL
+#undef DC_PRE
+#undef DC_POST
+	}
 	dc_scan_report();
 	if (dc_scan_stats.fixed_edges) {
 		struct dc_scan_stats *s = &dc_scan_stats;

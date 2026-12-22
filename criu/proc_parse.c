@@ -44,6 +44,7 @@
 #include "hugetlb.h"
 #include "pidfd.h"
 #include "smaps-prefetch.h"
+#include "dsa-scan.h"
 
 #include "protobuf.h"
 #include "images/fdinfo.pb-c.h"
@@ -836,8 +837,12 @@ int parse_smaps(pid_t pid, struct vm_area_list *vma_area_list, dump_filemap_t du
 
 	vm_area_list_init(vma_area_list);
 
+	DC_MARK(take_begin);
 	if (smaps_prefetch_take(pid, &prefetched))
 		goto err_n;
+	DC_MARK(take_end);
+	if (dc_front_active())
+		dc_scan_stats.front.prefetched = !!prefetched;
 	next = prefetched;
 	if (!prefetched) {
 		f.fd = open_proc(pid, "smaps");

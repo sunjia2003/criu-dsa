@@ -24,7 +24,16 @@ int dc_memory_add(struct dc_memory *m, struct dc_extent e, const void *data);
 int dc_memory_update(struct dc_memory *m, const struct dc_identity *parent, const struct dc_identity *current);
 void dc_memory_close(struct dc_memory *m);
 
-int dc_stage(struct dc_memory *m, void *arena, uint64_t off, uint64_t bytes);
+#define DC_POST_FIELDS(X) \
+	X(walk_end_ns) X(sort_begin_ns) X(sort_end_ns) X(coverage_end_ns) X(ranges_end_ns) \
+	X(runs_before_sort) X(images_end_ns) X(sync_end_ns) X(image_ns) X(page_write_ns) X(page_sync_ns) X(page_bytes)
+struct dc_post_stats {
+#define DC_FIELD(name) uint64_t name;
+	DC_POST_FIELDS(DC_FIELD)
+#undef DC_FIELD
+};
+
+int dc_stage(struct dc_memory *m, void *arena, uint64_t off, uint64_t bytes, struct dc_post_stats *post);
 struct rusage;
 struct dc_store;
 struct dc_store *dc_store_create(struct dc_memory *m);

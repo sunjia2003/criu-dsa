@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "log.h"
@@ -109,6 +110,8 @@ static int read_smaps(struct smaps_input *input)
 /* Only the main thread uses CRIU's proc cache, bfd, namespace helpers and logger. */
 static void *prefetch_read(void *unused)
 {
+	struct rusage before, after;
+	u64 start = 0;
 	size_t i;
 
 	(void)unused;
@@ -127,6 +130,13 @@ static void *prefetch_read(void *unused)
 		prefetch.error = errno;
 		return NULL;
 	}
+	if (dc_scan_stats.trace) {
+		if (getrusage(RUSAGE_THREAD, &before)) {
+			prefetch.error = errno;
+			return NULL;
+		}
+		start = dc_thread_now();
+	}
 	prefetch.read_begin = now_ns();
 	for (i = 0; i < smaps_stats.targets; i++) {
 		struct smaps_input *input = &prefetch.inputs[i];
@@ -138,6 +148,15 @@ static void *prefetch_read(void *unused)
 		}
 	}
 	prefetch.read_end = now_ns();
+	if (dc_scan_stats.trace) {
+		dc_scan_stats.front.reader_cpu_ns = dc_thread_now() - start;
+		if (getrusage(RUSAGE_THREAD, &after)) {
+			prefetch.error = errno;
+			return NULL;
+		}
+		dc_scan_stats.front.reader_nvcsw = after.ru_nvcsw - before.ru_nvcsw;
+		dc_scan_stats.front.reader_nivcsw = after.ru_nivcsw - before.ru_nivcsw;
+	}
 	return NULL;
 }
 
@@ -186,8 +205,14 @@ int smaps_prefetch_start(void)
 		pr_err("Can't initialize smaps reader: %s\n", strerror(error ? error : restore_error));
 		return -1;
 	}
-	if (count == 1 && dc_scan_early_start(root_item))
-		return -1;
+	if (count == 1) {
+		DC_MARK(early_start_begin);
+		if (dc_scan_early_start(root_item))
+			return -1;
+		DC_MARK(early_start_end);
+		if (dc_front_active())
+			dc_scan_stats.front.early_attempted = 1;
+	}
 	prefetch.net_begin = now_ns();
 	return 0;
 }

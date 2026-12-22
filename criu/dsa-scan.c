@@ -596,6 +596,8 @@ void dc_scan_early_stop(void)
 	if (!early.pool || !early.pool->worker[1].started)
 		return;
 	w = &early.pool->worker[1];
+	if (dc_front_active())
+		dc_scan_stats.front.early_joined = 1;
 	pthread_mutex_lock(&w->lock);
 	early.cancel = true;
 	while (w->state == PRESCAN)

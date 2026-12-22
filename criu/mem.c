@@ -661,10 +661,12 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
 	pmc_size = max(vma_area_list->nr_priv_pages_longest, vma_area_list->nr_shared_pages_longest);
 	if (pmc_init(&pmc, item->pid->real, &vma_area_list->h, pmc_size * PAGE_SIZE))
 		return -1;
+	DC_MARK(pmc_end);
 
 	if (dc_copying) {
 		if (dc_new_image(CR_FD_PAGEMAP, vpid(item), &im))
 			goto out;
+		DC_MARK(new_image_end);
 		pp = NULL;
 	} else {
 		/* Chunking applies only to the native, non-lazy dump. */
@@ -688,6 +690,7 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
 		xfer.transfer_lazy = !mdc->lazy;
 	} else {
 		ret = check_parent_page_xfer(CR_FD_PAGEMAP, vpid(item));
+		DC_MARK(parent_end);
 		if (ret < 0)
 			goto out_pp;
 
@@ -697,6 +700,9 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
 
 	if (xfer.parent) {
 		possible_pid_reuse = detect_pid_reuse(item, mdc->stat, mdc->parent_ie);
+		DC_MARK(reuse_end);
+		if (dc_front_active())
+			dc_scan_stats.front.reuse_checked = 1;
 		if (possible_pid_reuse == -1)
 			goto out_xfer;
 	}
@@ -709,8 +715,13 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
 	if (mdc->parent_ie)
 		parent_predump_mode = mdc->parent_ie->pre_dump_mode;
 
-	if (im && dc_scan_stats.fixed_edges && !dc_scan_stats.entry)
+	if (im && dc_scan_stats.fixed_edges && !dc_scan_stats.entry) {
 		dc_scan_stats.entry = dc_scan_now();
+		if (dc_scan_stats.trace) {
+			dc_scan_stats.front.has_parent = has_parent;
+			dc_front_end();
+		}
+	}
 	if (im)
 		dc_switch(DC_SCAN);
 	list_for_each_entry(vma_area, &vma_area_list->h, list) {
@@ -790,6 +801,7 @@ int parasite_dump_pages_seized(struct pstree_item *item, struct vm_area_list *vm
 	struct parasite_dump_pages_args *pargs;
 
 	pargs = prep_dump_pages_args(ctl, vma_area_list, mdc->pre_dump);
+	DC_MARK(args_end);
 
 	/*
 	 * Add PROT_READ protection for all VMAs we're about to
@@ -833,7 +845,10 @@ int parasite_dump_pages_seized(struct pstree_item *item, struct vm_area_list *vm
 
 	if (!mdc->pre_dump || opts.pre_dump_mode == PRE_DUMP_SPLICE) {
 		pargs->add_prot = PROT_READ;
+		if (dc_front_active())
+			dc_scan_stats.front.protect_vmas = pargs->nr_vmas;
 		ret = compel_rpc_call_sync(PARASITE_CMD_MPROTECT_VMAS, ctl);
+		DC_MARK(mprotect_end);
 		if (ret) {
 			pr_err("Can't dump unprotect vmas with parasite\n");
 			return ret;
