@@ -30,7 +30,7 @@ def verify(folder, layout, disk, expected):
     assert actual == {k: v * PAGE for k, v in expected.items()}
 
 
-def test(host, disk, folder, layout):
+def test(host, disk, folder, layout, io):
     def run(name, parent, flags, payload, error=0, fail=False):
         # Private and shmem share id 10. The first two private pages form
         # a single pagemap run crossing a real boundary in the VMA list.
@@ -40,9 +40,11 @@ def test(host, disk, folder, layout):
         pages = disk / (name + '.pages')
         pages.write_bytes(b''.join(bytes([b]) * PAGE for b in payload))
         result = subprocess.run([host, layout, folder, disk / name, disk / parent if parent else '-',
-                                 pages, str(error)], input=struct.pack(f'={len(v)}Q', *v), capture_output=True)
+                                 pages, str(error), io], cwd=disk, input=struct.pack(f'={len(v)}Q', *v), capture_output=True)
         print(name, result.stdout.decode().strip(), result.stderr.decode().strip(), flush=True)
         assert result.returncode == int(bool(error or fail))
+        if error != 6:
+            assert (disk / name / 'pages-1.img').read_bytes() == pages.read_bytes()
         if error or fail:
             assert b'DSA_INMEM ' not in result.stdout
             assert not (disk / name / 'state').stat().st_size
@@ -54,11 +56,11 @@ def test(host, disk, folder, layout):
             assert 0 < int(info['disk_published_ns']) <= int(info['begin_ns']) <= int(info['end_ns'])
             assert int(info['update_ns']) == int(info['end_ns']) - int(info['begin_ns'])
 
-    print(layout)
+    print(layout, io)
     run('full', None, 6, b'abcd')
     expected = {0: b'd', 1: b'a', 2: b'b', 4: b'c'}
     verify(folder, layout, disk / 'full', expected)
-    for error in range(1, 6):
+    for error in range(1, 8):
         run('reject' + str(error), 'full', 1, b'z', error)
         verify(folder, layout, disk / 'full', expected)
     run('incremental', 'full', 1, b'e')
@@ -69,7 +71,7 @@ def test(host, disk, folder, layout):
     next(p for p in folder.iterdir() if p.name != 'index').unlink()
     run('missing', 'incremental', 1, b'g', fail=True)
     assert not (folder / 'index').exists()
-    print(layout, 'PASS: final directory barriers, hook status, cross-VMA ranges, shmem and invalidation')
+    print(layout, io, 'PASS: file and directory barriers, hook status, cross-VMA ranges, shmem and invalidation')
 
 
 if __name__ == '__main__':
@@ -78,7 +80,8 @@ if __name__ == '__main__':
         host = Path(tmp) / 'host'
         build(sys.argv[1], host)
         for mode in ('sparse', 'packed'):
-            with tempfile.TemporaryDirectory(dir='/dev/shm') as store:
-                root = Path(tmp) / mode
-                root.mkdir()
-                test(host, root, Path(store), mode)
+            for io in ('direct', 'writeback'):
+                with tempfile.TemporaryDirectory(dir='/dev/shm') as store:
+                    root = Path(tmp) / (mode + '-' + io)
+                    root.mkdir()
+                    test(host, root, Path(store), mode, io)

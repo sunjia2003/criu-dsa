@@ -4,7 +4,9 @@
 #include <assert.h>
 #include "criu/dsa-copy.c"
 
-static int directory, injection, syncs;
+struct cr_options opts;
+struct dc_scan_stats dc_scan_stats;
+static int directory, injection, syncs, file_syncs;
 static ino_t original;
 
 void print_on_level(unsigned int level, const char *format, ...)
@@ -39,11 +41,15 @@ int __wrap_fsync(int fd)
 
 	assert(index_inode() == original);
 	assert(fstatat(dc.memory.dir, "index.next", &st, 0) == -1 && errno == ENOENT);
-	if (++syncs == injection && injection <= 4) {
-		errno = EIO;
-		return -1;
+	assert(!fstat(fd, &st));
+	if (S_ISDIR(st.st_mode)) {
+		if (++syncs != injection || injection > 4)
+			return __real_fsync(fd);
+	} else if (++file_syncs + 5 != injection) {
+		return __real_fsync(fd);
 	}
-	return __real_fsync(fd);
+	errno = EIO;
+	return -1;
 }
 
 static uint64_t number(void)
@@ -87,19 +93,49 @@ static void images(const char *file)
 	assert(!fclose(pages));
 }
 
+static int fixture_publish(const char *io)
+{
+	int fd, ret;
+
+	if (io) {
+		bool direct = !strcmp(io, "direct");
+
+		assert(direct || !strcmp(io, "writeback"));
+		opts.image_io_mode = direct ? IMAGE_IO_DIRECT : IMAGE_IO_WRITEBACK;
+		fd = openat(directory, "pages-1.img", O_CREAT | O_WRONLY | O_EXCL | (direct ? O_DIRECT : 0), 0600);
+		assert(fd >= 0);
+		ret = write_page_data(fd, dc.arena + DC_DATA_OFFSET, dc.next - DC_DATA_OFFSET);
+		assert(!close(fd));
+		if (ret)
+			return ret;
+	}
+	fd = openat(directory, DC_PENDING, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	assert(fd >= 0 && write(fd, "test", 4) == 4);
+	if (io) {
+		assert(!dc_track_fd(CR_FD_INVENTORY, fd) && !close(fd));
+		if (sync_files())
+			return -1;
+	} else {
+		assert(!__real_fsync(fd) && !close(fd));
+	}
+	return publish_inventory(directory);
+}
+
 int main(int argc, char **argv)
 {
 	int fd, ret;
 	struct stat st;
 
-	assert(argc == 7);
+	assert(argc == 7 || argc == 8);
 	dc.pid = getppid();
 	dc.host = getpid();
 	assert(!dc_memory_open(&dc.memory, argv[1], argv[2]) && dc.memory.layout);
 	original = index_inode();
 	assert(!mkdir(argv[3], 0700));
 	directory = open(argv[3], O_DIRECTORY | O_RDONLY);
-	assert(directory >= 0);
+	assert(directory >= 0 && !check_image_dir(directory));
+	if (argc == 8 && !original)
+		assert(check_image_dir(dc.memory.dir) == -1 && errno == EINVAL);
 	dc.state = openat(directory, "state", O_RDWR | O_CREAT | O_EXCL, 0600);
 	assert(dc.state >= 0);
 	dc.staged = true;
@@ -109,10 +145,11 @@ int main(int argc, char **argv)
 		dc.incremental = true;
 	}
 	images(argv[5]);
-	injection = atoi(argv[6]); /* 1..4 directory sync failures, 5 post-dump error */
-	fd = openat(directory, DC_PENDING, O_WRONLY | O_CREAT | O_EXCL, 0600);
-	assert(fd >= 0 && write(fd, "test", 4) == 4 && !__real_fsync(fd) && !close(fd));
-	ret = publish_inventory(directory);
+	/* 1..4 directory syncs, 5 hook status, 6 pages sync, 7 inventory sync. */
+	injection = atoi(argv[6]);
+	ret = fixture_publish(argv[7]);
+	if (argc == 8)
+		assert(file_syncs == (injection == 6 ? 1 : 2));
 	assert((!ret && syncs == 4 && dc.published) || (ret && !dc.published));
 	assert(index_inode() == original);
 	ret = dc_complete(ret ?: (injection == 5));

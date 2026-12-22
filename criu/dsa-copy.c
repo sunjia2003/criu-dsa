@@ -379,10 +379,22 @@ static DIR *read_image_dir(int fd)
 
 static int check_image_dir(int fd)
 {
-	DIR *dir = read_image_dir(fd);
+	DIR *dir;
 	struct dirent *entry;
 	int ret = -1;
 
+	if (dc.memory.layout) {
+		struct statfs fs;
+
+		if (fstatfs(fd, &fs))
+			return -1;
+		if (fs.f_type == TMPFS_MAGIC || fs.f_type == RAMFS_MAGIC || fs.f_type == HUGETLBFS_MAGIC) {
+			pr_err("CRIU_DSA_INMEM needs a persistent disk image directory\n");
+			errno = EINVAL;
+			return -1;
+		}
+	}
+	dir = read_image_dir(fd);
 	if (!dir)
 		return -1;
 	errno = 0;
