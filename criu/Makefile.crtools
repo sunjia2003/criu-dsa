@@ -41,6 +41,7 @@ obj-y			+= log.o
 obj-y			+= lsm.o
 obj-y			+= mem.o
 obj-y			+= dsa-copy.o
+obj-y			+= dsa-inmem.o
 obj-y			+= dsa-scan.o
 obj-y			+= memfd.o
 obj-y			+= mount.o
