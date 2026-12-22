@@ -87,7 +87,7 @@ def apply(lib, folder, layout, old, new, number, split=False, fail=False, limit=
         assert store.inherited == sum(x == old.get(k) for k, x in new.items()) * PAGE
         if layout == 'packed':
             a = {k: i for i, k in enumerate(sorted(old))}
-            moved = sum(a[k] != i for i, k in enumerate(sorted(new)) if k in a and new[k] == old[k])
+            moved = sum(a[k] != i for i, k in enumerate(sorted(new)) if k in a)
             assert store.moved == moved * PAGE, (number, store.moved, moved)
         actual = {}
         names = {'index', 'pages'} if layout == 'packed' else {'index'}

@@ -598,7 +598,10 @@ static int sparse(struct dc_memory *m, struct dc_store *store, struct dc_ms_stat
 
 			if (reuse && clear_gap(b->fd, old, e, pos, r->e.start, s))
 				return -1;
-			if (!r->data && !reuse) {
+			if (r->data && !store->resident) {
+				if (transfer(b->fd, (void *)r->data, r->e.end - r->e.start, r->e.offset, true))
+					return -1;
+			} else if (!r->data && !reuse) {
 				t = clock_ns();
 				if (migrate(m, old, b->fd, &r->e, s))
 					return -1;
@@ -608,6 +611,14 @@ static int sparse(struct dc_memory *m, struct dc_store *store, struct dc_ms_stat
 		} while (i < m->nr && same_vma(e, &m->runs[i].e));
 		if (reuse && clear_gap(b->fd, old, e, pos, e->limit, s))
 			return -1;
+		/* Standalone dumps stream one VMA at a time, including the close. */
+		if (!store->resident) {
+			int fd = b->fd;
+
+			b->fd = -1;
+			if (close(fd))
+				return -1;
+		}
 		while (k < v->h.nr && same_vma(e, &v->extents[k]))
 			k++;
 	}
@@ -744,6 +755,18 @@ static int packed(struct dc_memory *m, struct dc_store *store, struct dc_ms_stat
 		s->move_count = store->nr_moves;
 		s->layout_ns += clock_ns() - t;
 	}
+	if (!store->resident) {
+		/* Preserve the standalone sequence: move, unmap, pwrite, truncate. */
+		if (unmap_file(b, s))
+			return -1;
+		for (i = 0; i < m->nr; i++) {
+			const struct dc_run *r = &m->runs[i];
+
+			if (r->data && transfer(b->fd, (void *)r->data, r->e.end - r->e.start, r->e.offset, true))
+				return -1;
+		}
+		return ftruncate(b->fd, m->total);
+	}
 	if (size != m->total) {
 		t = clock_ns();
 		if (map_file(b, m->total, store->resident, s))
@@ -763,7 +786,7 @@ static int apply_ranges(struct view *v, const unsigned char *arena, const struct
 	for (i = 0; i < nr; i++) {
 		const struct dc_update_range *r = &ranges[i];
 		struct dc_extent key = { .type = r->type, .id = r->id };
-		const unsigned char *src = arena ? arena + r->raw_offset : (const void *)(uintptr_t)r->raw_offset;
+		const unsigned char *src = arena + r->raw_offset;
 		uint64_t pos = r->address, left = r->length;
 
 		while (left) {
@@ -797,11 +820,8 @@ static int apply_ranges(struct view *v, const unsigned char *arena, const struct
 				n = left;
 			if (off > b->len || n > b->len - off)
 				return invalid(EOVERFLOW);
-			if (arena) {
-				memcpy(b->map + off, src, n);
-				s->copy_calls++;
-			} else if (transfer(b->fd, (void *)src, n, off, true))
-				return -1;
+			memcpy(b->map + off, src, n);
+			s->copy_calls++;
 			s->update_bytes += n;
 			src += n;
 			pos += n;
@@ -816,10 +836,9 @@ static int update(struct dc_memory *m, struct dc_store *store, const struct dc_i
 		  size_t nr, struct dc_ms_stats *s)
 {
 	struct view *old = &store->active, *v = &store->next;
-	struct dc_update_range *local = NULL;
 	uint64_t t;
 	size_t i;
-	int fd, ret = -1;
+	int fd;
 
 	v->h = (struct header){ .magic = INDEX_MAGIC, .layout = m->layout, .identity = *current };
 	if (parent && (!old->h.magic || memcmp(&old->h.identity, parent, sizeof(*parent))))
@@ -831,59 +850,45 @@ static int update(struct dc_memory *m, struct dc_store *store, const struct dc_i
 			s->vma_count++;
 	if (reserve((void **)&v->files, &v->file_cap, m->layout == DC_MEM_PACKED ? 1 : s->vma_count, sizeof(*v->files)))
 		return -1;
-	if (!store->resident && m->nr) {
-		local = calloc(m->nr, sizeof(*local));
-		if (!local)
-			return -1;
-		for (i = 0; i < m->nr; i++) {
-			const struct dc_run *r = &m->runs[i];
-
-			if (r->data)
-				local[nr++] = (struct dc_update_range){ r->e.type, r->e.id, r->e.start,
-					(uintptr_t)r->data, r->e.end - r->e.start };
-		}
-		ranges = local;
-	}
+	/* Only the service supplies ranges to exclude overwritten bytes from moves.
+	 * A standalone dump moves the entire surviving suffix, as before. */
 	if (intersections(m, store, parent != NULL, ranges, nr))
-		goto out;
+		return -1;
 	t = clock_ns();
 	s->plan_ns = t - s->update_begin_ns;
 	fd = file_at(m->dir, "index.next", O_RDWR | O_CREAT | O_EXCL);
 	if (fd < 0)
-		goto out;
+		return -1;
 	s->index_bytes = sizeof(v->h) + v->h.nr * sizeof(*v->extents);
 	if (transfer(fd, &v->h, sizeof(v->h), 0, true) ||
 	    transfer(fd, v->extents, v->h.nr * sizeof(*v->extents), sizeof(v->h), true)) {
 		finish_file(fd, -1);
-		goto out;
+		return -1;
 	}
 	if (close(fd) || (old->h.magic && unlinkat(m->dir, "index", 0)))
-		goto out;
+		return -1;
 	s->index_ns = clock_ns() - t;
 	if (m->layout == DC_MEM_PACKED ? packed(m, store, s) : sparse(m, store, s))
-		goto out;
+		return -1;
 	s->backing_count = v->nr_files;
 	t = clock_ns();
-	if (apply_ranges(v, arena, ranges, nr, s) || s->update_bytes != m->present)
-		goto out;
+	if (store->resident && (apply_ranges(v, arena, ranges, nr, s) || s->update_bytes != m->present))
+		return -1;
 	s->copy_ns = clock_ns() - t;
 	t = clock_ns();
 	if (retire(m, store, s) || (!store->resident && release_files(v, s)))
-		goto out;
+		return -1;
 	s->cleanup_ns = clock_ns() - t;
 	t = clock_ns();
 	if (renameat(m->dir, "index.next", m->dir, "index"))
-		goto out;
+		return -1;
 	{
 		struct view tmp = *old;
 		*old = *v;
 		*v = tmp;
 	}
 	s->index_ns += clock_ns() - t;
-	ret = 0;
-out:
-	free(local);
-	return ret;
+	return 0;
 }
 
 int dc_resident_update(struct dc_memory *m, struct dc_store *store, const struct dc_meta *h,
