@@ -11,6 +11,7 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/vfs.h>
 #include <unistd.h>
 #include <time.h>
@@ -63,11 +64,13 @@ static int finish_file(int fd, int ret)
 	return ret ?: err;
 }
 
-static int transfer(int fd, void *buf, size_t len, uint64_t off, bool write_data)
+static int transfer_counted(int fd, void *buf, size_t len, uint64_t off, bool write_data, uint64_t *calls)
 {
 	while (len) {
 		ssize_t n = write_data ? pwrite(fd, buf, len, off) : pread(fd, buf, len, off);
 
+		if (calls)
+			(*calls)++;
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n <= 0)
@@ -77,6 +80,11 @@ static int transfer(int fd, void *buf, size_t len, uint64_t off, bool write_data
 		len -= n;
 	}
 	return 0;
+}
+
+static int transfer(int fd, void *buf, size_t len, uint64_t off, bool write_data)
+{
+	return transfer_counted(fd, buf, len, off, write_data, NULL);
 }
 
 int dc_memory_open(struct dc_memory *m, const char *layout, const char *dir)
@@ -250,7 +258,8 @@ struct move {
 struct backing {
 	int fd;
 	unsigned char *map;
-	uint64_t len;
+	uint64_t len, old_len;
+	enum { NEW_FILE, STABLE, REMAPPED, REBUILT } path;
 	size_t first;
 };
 
@@ -258,7 +267,7 @@ struct dc_store {
 	struct view active, next;
 	struct move *moves;
 	size_t move_cap, nr_moves;
-	bool resident;
+	bool resident, remap, first_pwrite;
 };
 
 static uint64_t clock_ns(void)
@@ -333,6 +342,20 @@ static void free_store(struct dc_store *store)
 	free(store->moves);
 }
 
+static int strategy(const char *name, const char *normal, const char *alternative, bool *selected)
+{
+	const char *value = getenv(name);
+
+	if (!value || !strcmp(value, normal))
+		return 0;
+	if (strcmp(value, alternative)) {
+		fprintf(stderr, "Invalid %s (expected %s or %s)\n", name, normal, alternative);
+		return invalid(EINVAL);
+	}
+	*selected = true;
+	return 0;
+}
+
 struct dc_store *dc_store_create(struct dc_memory *m)
 {
 	struct dc_store *store;
@@ -341,8 +364,14 @@ struct dc_store *dc_store_create(struct dc_memory *m)
 	if (empty_store(m->dir))
 		return NULL;
 	store = calloc(1, sizeof(*store));
-	if (store)
-		store->resident = true;
+	if (!store)
+		return NULL;
+	if (strategy("CRIU_DSA_RESIZE", "rebuild", "mremap", &store->remap) ||
+	    strategy("CRIU_DSA_FIRST_WRITE", "memcpy", "pwrite", &store->first_pwrite)) {
+		free(store);
+		return NULL;
+	}
+	store->resident = true;
 	return store;
 }
 
@@ -353,22 +382,101 @@ void dc_store_destroy(struct dc_store *store)
 	free(store);
 }
 
+static int set_length(int fd, uint64_t len, struct dc_ms_stats *s)
+{
+	uint64_t t = clock_ns();
+	int ret = ftruncate(fd, len);
+
+	s->truncate_ns += clock_ns() - t;
+	return ret;
+}
+
+/* Grow the file before exposing new offsets. Shrink the mapping before
+ * truncating the file. b->len must always be valid for cleanup. */
+static int resize_mapping(struct backing *b, uint64_t len, bool mapped, struct dc_ms_stats *s)
+{
+	bool grow = len > b->len, extended = false;
+	uint64_t prefix = grow ? b->len : len;
+	uint64_t t;
+
+	if (b->path != NEW_FILE) {
+		s->resized_old_bytes += b->len;
+		s->resized_new_bytes += len;
+		if (grow) {
+			s->grow_count++;
+			s->grow_bytes += len - b->len;
+		} else {
+			s->shrink_count++;
+			s->shrink_bytes += b->len - len;
+		}
+	}
+	if (s->resize_mode && mapped && b->map && b->len && len) {
+		const uintptr_t old = (uintptr_t)b->map;
+		const size_t old_len = b->len;
+		void *p;
+
+		if (grow) {
+			if (set_length(b->fd, len, s))
+				return -1;
+			extended = true;
+		}
+		s->remap_attempts++;
+		t = clock_ns();
+		p = mremap(b->map, old_len, len, MREMAP_MAYMOVE);
+		if (p != MAP_FAILED) {
+			b->map = p;
+			b->len = len;
+			b->path = REMAPPED;
+			s->mremap_ns += clock_ns() - t;
+			s->remap_prefix_bytes += prefix;
+			if ((uintptr_t)p == old)
+				s->remap_same++;
+			else
+				s->remap_moved++;
+			return grow ? 0 : set_length(b->fd, len, s);
+		}
+		/* Never retry invalid addresses, flags or a corrupt mapping. */
+		if (errno != ENOMEM && errno != EAGAIN)
+			return -1;
+		if (!s->remap_errno_first)
+			s->remap_errno_first = errno;
+		s->mremap_ns += clock_ns() - t;
+		s->remap_fallback++;
+	}
+	if (b->map) {
+		t = clock_ns();
+		if (unmap_file(b, s))
+			return -1;
+		s->unmap_ns += clock_ns() - t;
+		if (mapped && len) {
+			b->path = REBUILT;
+			s->rebuild_count++;
+			s->rebuild_prefix_bytes += prefix;
+		}
+	}
+	if (!extended && set_length(b->fd, len, s))
+		return -1;
+	b->len = len;
+	return 0;
+}
+
 static int map_file(struct backing *b, uint64_t len, bool mapped, struct dc_ms_stats *s)
 {
 	if (len > SIZE_MAX)
 		return invalid(EOVERFLOW);
 	if (len != b->len) {
-		if (unmap_file(b, s) || ftruncate(b->fd, len))
+		if (resize_mapping(b, len, mapped, s))
 			return -1;
-		b->len = len;
 		s->resize_count++;
 	}
 	if (mapped && len && !b->map) {
+		uint64_t t = clock_ns();
 		void *p = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, b->fd, 0);
 
 		if (p == MAP_FAILED)
 			return -1;
 		b->map = p;
+		s->mmap_ns += clock_ns() - t;
 		s->mmap_count++;
 	}
 	return 0;
@@ -391,7 +499,7 @@ static struct backing *file_for(const struct view *v, const struct dc_extent *e)
 	return lo < v->nr_files && same_vma(v->extents + v->files[lo].first, e) ? v->files + lo : NULL;
 }
 
-static int backing(int dir, const char *name, bool reuse, uint64_t length)
+static int backing(int dir, const char *name, bool reuse, uint64_t length, struct dc_ms_stats *s)
 {
 	struct stat st;
 	int fd = file_at(dir, name, O_RDWR | (reuse ? 0 : O_CREAT | O_EXCL));
@@ -402,7 +510,7 @@ static int backing(int dir, const char *name, bool reuse, uint64_t length)
 		if (!fstat(fd, &st) && (uint64_t)st.st_size == length)
 			return fd;
 		errno = ESTALE;
-	} else if (!ftruncate(fd, length)) {
+	} else if (!set_length(fd, length, s)) {
 		return fd;
 	}
 	return finish_file(fd, -1);
@@ -418,13 +526,14 @@ static int take_file(int dir, struct backing *b, struct backing *from, const cha
 			return invalid(ESTALE);
 		b->fd = from->fd;
 		b->map = from->map;
-		b->len = from->len;
+		b->len = b->old_len = from->len;
+		b->path = STABLE;
 		from->fd = -1;
 		from->map = NULL;
 		s->reused_count++;
 		return 0;
 	}
-	b->fd = backing(dir, name, reuse, len);
+	b->fd = backing(dir, name, reuse, len, s);
 	if (b->fd < 0)
 		return -1;
 	b->len = len;
@@ -497,7 +606,7 @@ static int migrate(struct dc_memory *m, const struct view *old, int dst, const s
 			src = b->fd;
 		else {
 			vma_name(name, p);
-			src = backing(m->dir, name, true, p->limit - p->base);
+			src = backing(m->dir, name, true, p->limit - p->base, s);
 		}
 		if (src < 0)
 			return -1;
@@ -522,10 +631,41 @@ static int migrate(struct dc_memory *m, const struct view *old, int dst, const s
 	return 0;
 }
 
+static uint64_t usage_ns(struct timeval tv)
+{
+	return (uint64_t)tv.tv_sec * 1000000000 + tv.tv_usec * 1000;
+}
+
+#define USAGE_DELTA(phase, start, end) do {                                    \
+	s->phase##_minflt += (end).ru_minflt - (start).ru_minflt;               \
+	s->phase##_majflt += (end).ru_majflt - (start).ru_majflt;               \
+	s->phase##_user_ns += usage_ns((end).ru_utime) - usage_ns((start).ru_utime); \
+	s->phase##_sys_ns += usage_ns((end).ru_stime) - usage_ns((start).ru_stime);   \
+} while (0)
+
+static int layout_end(struct dc_ms_stats *s, const struct rusage *before, uint64_t t, bool hole)
+{
+	uint64_t elapsed = clock_ns() - t;
+	struct rusage end;
+
+	s->layout_ns += elapsed;
+	if (hole)
+		s->hole_ns += elapsed;
+	else
+		s->move_ns += elapsed;
+	if (before) {
+		if (getrusage(RUSAGE_THREAD, &end))
+			return -1;
+		USAGE_DELTA(layout, *before, end);
+	}
+	return 0;
+}
+
 static int clear_gap(int fd, const struct view *old, const struct dc_extent *e, uint64_t start, uint64_t end,
-		     struct dc_ms_stats *s)
+		     struct dc_ms_stats *s, bool resident)
 {
 	struct dc_extent *p;
+	struct rusage before;
 	uint64_t t;
 
 	if (start == end)
@@ -533,12 +673,13 @@ static int clear_gap(int fd, const struct view *old, const struct dc_extent *e, 
 	p = lookup(old, e, start);
 	if (!p || p->start >= end)
 		return 0;
+	if (resident && getrusage(RUSAGE_THREAD, &before))
+		return -1;
 	t = clock_ns();
 	if (fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, start - e->base, end - start))
 		return -1;
-	s->layout_ns += clock_ns() - t;
 	s->hole_bytes += end - start;
-	return 0;
+	return layout_end(s, resident ? &before : NULL, t, true);
 }
 
 /* A growing heap keeps its offsets. Resize in place unless the changed
@@ -596,20 +737,24 @@ static int sparse(struct dc_memory *m, struct dc_store *store, struct dc_ms_stat
 		do {
 			struct dc_run *r = &m->runs[i++];
 
-			if (reuse && clear_gap(b->fd, old, e, pos, r->e.start, s))
+			if (reuse && clear_gap(b->fd, old, e, pos, r->e.start, s, store->resident))
 				return -1;
 			if (r->data && !store->resident) {
 				if (transfer(b->fd, (void *)r->data, r->e.end - r->e.start, r->e.offset, true))
 					return -1;
 			} else if (!r->data && !reuse) {
-				t = clock_ns();
-				if (migrate(m, old, b->fd, &r->e, s))
+				struct rusage before;
+
+				if (store->resident && getrusage(RUSAGE_THREAD, &before))
 					return -1;
-				s->layout_ns += clock_ns() - t;
+				t = clock_ns();
+				if (migrate(m, old, b->fd, &r->e, s) ||
+				    layout_end(s, store->resident ? &before : NULL, t, false))
+					return -1;
 			}
 			pos = r->e.end;
 		} while (i < m->nr && same_vma(e, &m->runs[i].e));
-		if (reuse && clear_gap(b->fd, old, e, pos, e->limit, s))
+		if (reuse && clear_gap(b->fd, old, e, pos, e->limit, s, store->resident))
 			return -1;
 		/* Standalone dumps stream one VMA at a time, including the close. */
 		if (!store->resident) {
@@ -729,12 +874,21 @@ static int packed(struct dc_memory *m, struct dc_store *store, struct dc_ms_stat
 	*b = (struct backing){ .fd = -1 };
 	if (take_file(m->dir, b, old->nr_files ? old->files : NULL, "pages", !!old->h.magic, old->h.bytes, s))
 		return -1;
-	if (size > old->h.bytes && fallocate(b->fd, 0, old->h.bytes, size - old->h.bytes))
-		return -1;
+	if (size > old->h.bytes) {
+		uint64_t begin = clock_ns();
+
+		if (fallocate(b->fd, 0, old->h.bytes, size - old->h.bytes))
+			return -1;
+		s->alloc_ns += clock_ns() - begin;
+	}
 	if (map_file(b, size, store->resident || store->nr_moves, s))
 		return -1;
 	s->map_ns += clock_ns() - t;
 	if (store->nr_moves) {
+		struct rusage before;
+
+		if (store->resident && getrusage(RUSAGE_THREAD, &before))
+			return -1;
 		t = clock_ns();
 		for (i = 0; i < store->nr_moves; i++) {
 			const struct move *r = &store->moves[i];
@@ -753,7 +907,8 @@ static int packed(struct dc_memory *m, struct dc_store *store, struct dc_ms_stat
 			}
 		}
 		s->move_count = store->nr_moves;
-		s->layout_ns += clock_ns() - t;
+		if (layout_end(s, store->resident ? &before : NULL, t, false))
+			return -1;
 	}
 	if (!store->resident) {
 		/* Preserve the standalone sequence: move, unmap, pwrite, truncate. */
@@ -776,8 +931,28 @@ static int packed(struct dc_memory *m, struct dc_store *store, struct dc_ms_stat
 	return 0;
 }
 
+/* Attribute a crossing write by byte overlap without splitting the copy. */
+static void account_write(const struct backing *b, struct dc_ms_stats *s, uint64_t off, uint64_t n)
+{
+	uint64_t prefix;
+
+	if (b->path == NEW_FILE)
+		s->new_file_write_bytes += n;
+	else if (b->path == STABLE)
+		s->stable_write_bytes += n;
+	else {
+		prefix = off >= b->old_len ? 0 : (n < b->old_len - off ? n : b->old_len - off);
+		s->prefix_write_bytes += prefix;
+		s->tail_write_bytes += n - prefix;
+		if (b->path == REMAPPED)
+			s->remap_write_bytes += prefix;
+		else
+			s->rebuild_write_bytes += prefix;
+	}
+}
+
 /* No page alignment assumption here. The caller has validated source bounds.
- * Standalone dumps keep their pwrite path. Both resident layouts use memcpy. */
+ * Only resident first writes can use pwrite here. */
 static int apply_ranges(struct view *v, const unsigned char *arena, const struct dc_update_range *ranges,
 			size_t nr, struct dc_ms_stats *s)
 {
@@ -820,8 +995,17 @@ static int apply_ranges(struct view *v, const unsigned char *arena, const struct
 				n = left;
 			if (off > b->len || n > b->len - off)
 				return invalid(EOVERFLOW);
-			memcpy(b->map + off, src, n);
-			s->copy_calls++;
+			if (s->write_mode) {
+				if (transfer_counted(b->fd, (void *)src, n, off, true, &s->pwrite_syscalls))
+					return -1;
+				s->pwrite_ranges++;
+				s->pwrite_bytes += n;
+			} else {
+				memcpy(b->map + off, src, n);
+				s->copy_calls++;
+				s->memcpy_bytes += n;
+			}
+			account_write(b, s, off, n);
 			s->update_bytes += n;
 			src += n;
 			pos += n;
@@ -833,13 +1017,17 @@ static int apply_ranges(struct view *v, const unsigned char *arena, const struct
 
 static int update(struct dc_memory *m, struct dc_store *store, const struct dc_identity *parent,
 		  const struct dc_identity *current, const unsigned char *arena, const struct dc_update_range *ranges,
-		  size_t nr, struct dc_ms_stats *s)
+		  size_t nr, struct dc_ms_stats *s, const struct rusage *before)
 {
+	struct rusage begin, end;
 	struct view *old = &store->active, *v = &store->next;
 	uint64_t t;
 	size_t i;
 	int fd;
 
+	s->resize_mode = store->remap;
+	s->first_write_mode = store->first_pwrite;
+	s->write_mode = store->resident && store->first_pwrite && !old->h.magic && !parent;
 	v->h = (struct header){ .magic = INDEX_MAGIC, .layout = m->layout, .identity = *current };
 	if (parent && (!old->h.magic || memcmp(&old->h.identity, parent, sizeof(*parent))))
 		return invalid(ESTALE);
@@ -854,6 +1042,11 @@ static int update(struct dc_memory *m, struct dc_store *store, const struct dc_i
 	 * A standalone dump moves the entire surviving suffix, as before. */
 	if (intersections(m, store, parent != NULL, ranges, nr))
 		return -1;
+	if (before) {
+		if (getrusage(RUSAGE_THREAD, &end))
+			return -1;
+		USAGE_DELTA(plan, *before, end);
+	}
 	t = clock_ns();
 	s->plan_ns = t - s->update_begin_ns;
 	fd = file_at(m->dir, "index.next", O_RDWR | O_CREAT | O_EXCL);
@@ -868,13 +1061,29 @@ static int update(struct dc_memory *m, struct dc_store *store, const struct dc_i
 	if (close(fd) || (old->h.magic && unlinkat(m->dir, "index", 0)))
 		return -1;
 	s->index_ns = clock_ns() - t;
+	if (before && getrusage(RUSAGE_THREAD, &begin))
+		return -1;
 	if (m->layout == DC_MEM_PACKED ? packed(m, store, s) : sparse(m, store, s))
 		return -1;
 	s->backing_count = v->nr_files;
+	if (before && getrusage(RUSAGE_THREAD, &end))
+		return -1;
 	t = clock_ns();
 	if (store->resident && (apply_ranges(v, arena, ranges, nr, s) || s->update_bytes != m->present))
 		return -1;
 	s->copy_ns = clock_ns() - t;
+	if (before) {
+		struct rusage written;
+
+		if (getrusage(RUSAGE_THREAD, &written))
+			return -1;
+		USAGE_DELTA(prepare, begin, end);
+		s->prepare_minflt -= s->layout_minflt;
+		s->prepare_majflt -= s->layout_majflt;
+		s->prepare_user_ns -= s->layout_user_ns;
+		s->prepare_sys_ns -= s->layout_sys_ns;
+		USAGE_DELTA(write, end, written);
+	}
 	t = clock_ns();
 	if (retire(m, store, s) || (!store->resident && release_files(v, s)))
 		return -1;
@@ -892,11 +1101,11 @@ static int update(struct dc_memory *m, struct dc_store *store, const struct dc_i
 }
 
 int dc_resident_update(struct dc_memory *m, struct dc_store *store, const struct dc_meta *h,
-		       const unsigned char *arena, struct dc_ms_stats *s)
+		       const unsigned char *arena, struct dc_ms_stats *s, const struct rusage *before)
 {
 	const struct dc_update_range *ranges = (const void *)(arena + h->ranges_offset);
 
-	return update(m, store, h->incremental ? &h->parent : NULL, &h->current, arena, ranges, h->range_count, s);
+	return update(m, store, h->incremental ? &h->parent : NULL, &h->current, arena, ranges, h->range_count, s, before);
 }
 
 int dc_memory_update(struct dc_memory *m, const struct dc_identity *parent, const struct dc_identity *current)
@@ -906,7 +1115,7 @@ int dc_memory_update(struct dc_memory *m, const struct dc_identity *parent, cons
 	int ret = -1;
 
 	if (!load_view(m, parent, &store.active))
-		ret = update(m, &store, parent, current, NULL, NULL, 0, &stats);
+		ret = update(m, &store, parent, current, NULL, NULL, 0, &stats, NULL);
 	free_store(&store);
 	return ret;
 }

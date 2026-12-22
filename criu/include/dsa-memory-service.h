@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 
-#define DC_MS_VERSION 25U
+#define DC_MS_VERSION 26U
 #define DC_MS_MAGIC 0x4350444dU
 #define DC_MS_END ((4ULL << 30) - (8ULL << 20) - 4096)
 #define DC_MS_ENV "CRIU_DSA_FG_META_REGION_BYTES"
@@ -93,7 +93,20 @@ static inline int dc_meta_valid(const struct dc_meta *h, uint64_t off)
 	X(vma_count) X(coverage_count) X(range_count) X(meta_bytes) X(open_count) X(mmap_count) \
 	X(resize_count) X(reused_count) X(backing_count) X(move_count) X(moved_bytes) X(hole_bytes) \
 	X(update_bytes) X(copy_calls) X(index_bytes) X(munmap_count) X(close_count) X(full_bytes) \
-	X(present_bytes) X(parent_bytes) X(inserted_bytes) X(removed_bytes)
+	X(present_bytes) X(parent_bytes) X(inserted_bytes) X(removed_bytes) \
+	X(resize_mode) X(first_write_mode) X(write_mode) \
+	X(grow_count) X(shrink_count) X(grow_bytes) X(shrink_bytes) \
+	X(remap_attempts) X(remap_same) X(remap_moved) X(remap_fallback) X(remap_errno_first) X(rebuild_count) \
+	X(resized_old_bytes) X(resized_new_bytes) X(remap_prefix_bytes) X(rebuild_prefix_bytes) \
+	X(alloc_ns) X(truncate_ns) X(unmap_ns) X(mmap_ns) X(mremap_ns) \
+	X(move_ns) X(hole_ns) X(memcpy_bytes) X(pwrite_bytes) X(pwrite_ranges) X(pwrite_syscalls) \
+	X(stable_write_bytes) X(prefix_write_bytes) X(tail_write_bytes) X(new_file_write_bytes) \
+	X(remap_write_bytes) X(rebuild_write_bytes) X(update_user_ns) X(update_sys_ns) X(update_nvcsw) X(update_nivcsw) \
+	X(plan_minflt) X(plan_majflt) X(plan_user_ns) X(plan_sys_ns) \
+	X(prepare_minflt) X(prepare_majflt) X(prepare_user_ns) X(prepare_sys_ns) \
+	X(layout_minflt) X(layout_majflt) X(layout_user_ns) X(layout_sys_ns) \
+	X(write_minflt) X(write_majflt) X(write_user_ns) X(write_sys_ns) \
+	X(rest_minflt) X(rest_majflt) X(rest_user_ns) X(rest_sys_ns)
 
 struct dc_ms_stats {
 #define DC_FIELD(name) uint64_t name;

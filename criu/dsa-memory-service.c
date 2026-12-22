@@ -24,10 +24,9 @@ static uint64_t now_ns(void)
 	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
-static uint64_t cpu_us(const struct rusage *r)
+static uint64_t ns(struct timeval tv)
 {
-	return (uint64_t)(r->ru_utime.tv_sec + r->ru_stime.tv_sec) * 1000000 +
-	       r->ru_utime.tv_usec + r->ru_stime.tv_usec;
+	return (uint64_t)tv.tv_sec * 1000000000 + tv.tv_usec * 1000;
 }
 
 static int env_fd(const char *name)
@@ -43,7 +42,7 @@ static int env_fd(const char *name)
 }
 
 static int apply(struct dc_memory *m, struct dc_store *store, const unsigned char *arena,
-		 const struct dc_meta *h, struct dc_ms_stats *s)
+		 const struct dc_meta *h, struct dc_ms_stats *s, const struct rusage *before)
 {
 	const struct dc_extent *c = (const void *)(h + 1);
 	const struct dc_update_range *r = (const void *)(arena + h->ranges_offset);
@@ -78,7 +77,7 @@ static int apply(struct dc_memory *m, struct dc_store *store, const unsigned cha
 	}
 	if (used || j != h->range_count || bytes != h->present_bytes)
 		return -1;
-	if (dc_resident_update(m, store, h, arena, s))
+	if (dc_resident_update(m, store, h, arena, s, before))
 		return -1;
 	s->coverage_count = h->coverage_count;
 	s->range_count = h->range_count;
@@ -111,6 +110,7 @@ int dc_service_main(void)
 		return -1;
 	store = dc_store_create(&m);
 	if (!store) {
+		perror("resident store configuration or directory");
 		dc_memory_close(&m);
 		return -1;
 	}
@@ -147,7 +147,7 @@ int dc_service_main(void)
 		    (!h->incremental || (last.generation == h->parent_generation &&
 					  !memcmp(&h->parent, &identity, sizeof(identity))))) {
 			errno = 0;
-			if (apply(&m, store, arena, h, s))
+			if (apply(&m, store, arena, h, s, &before))
 				p.error = errno ?: EINVAL;
 			else {
 				p.error = 0;
@@ -168,9 +168,19 @@ int dc_service_main(void)
 		s->service_cpu = sched_getcpu();
 		if (getrusage(RUSAGE_THREAD, &after))
 			break;
-		s->update_cpu_ns = (cpu_us(&after) - cpu_us(&before)) * 1000;
+		s->update_user_ns = ns(after.ru_utime) - ns(before.ru_utime);
+		s->update_sys_ns = ns(after.ru_stime) - ns(before.ru_stime);
+		s->update_cpu_ns = s->update_user_ns + s->update_sys_ns;
+		s->update_nvcsw = after.ru_nvcsw - before.ru_nvcsw;
+		s->update_nivcsw = after.ru_nivcsw - before.ru_nivcsw;
 		s->minor_faults = after.ru_minflt - before.ru_minflt;
 		s->major_faults = after.ru_majflt - before.ru_majflt;
+#define REMAINDER(k, total) s->rest_##k = s->total - s->plan_##k - s->prepare_##k - s->layout_##k - s->write_##k
+		REMAINDER(user_ns, update_user_ns);
+		REMAINDER(sys_ns, update_sys_ns);
+		REMAINDER(minflt, minor_faults);
+		REMAINDER(majflt, major_faults);
+#undef REMAINDER
 		s->update_end_ns = now_ns();
 		if (send(control, &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p) || p.error)
 			break;

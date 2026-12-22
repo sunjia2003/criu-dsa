@@ -161,7 +161,8 @@ def main():
         byte = Path(build) / 'byte'
         subprocess.run(['cc', '-D_GNU_SOURCE', '-O2', '-Wall', '-Wextra', '-Werror',
                         '-iquote', ROOT, '-iquote', ROOT / 'criu/include',
-                        ROOT / 'test/others/dsa-copy/inmem-byte.c', '-o', byte], check=True)
+                        ROOT / 'test/others/dsa-copy/inmem-byte.c', '-Wl,--wrap=mremap',
+                        '-Wl,--wrap=pwrite', '-o', byte], check=True)
         assert lib.dc_memory_open(Store(), None, None) == 0
         assert lib.dc_memory_open(Store(), b'off', None) == 0
         assert lib.dc_memory_open(Store(), b'unknown', None) == -1
@@ -169,8 +170,12 @@ def main():
         for layout in ('sparse', 'packed'):
             with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
                 test(lib, Path(tmp), layout)
-            with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
-                subprocess.run([byte, layout, tmp], check=True)
+            for resize in ('rebuild', 'mremap'):
+                for first in ('memcpy', 'pwrite'):
+                    with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
+                        subprocess.run([byte, layout, tmp], check=True,
+                                       env=dict(os.environ, CRIU_DSA_RESIZE=resize,
+                                                CRIU_DSA_FIRST_WRITE=first))
 
 
 if __name__ == '__main__':

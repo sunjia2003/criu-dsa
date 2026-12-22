@@ -25,10 +25,11 @@ int dc_memory_update(struct dc_memory *m, const struct dc_identity *parent, cons
 void dc_memory_close(struct dc_memory *m);
 
 int dc_stage(struct dc_memory *m, void *arena, uint64_t off, uint64_t bytes);
+struct rusage;
 struct dc_store;
 struct dc_store *dc_store_create(struct dc_memory *m);
 void dc_store_destroy(struct dc_store *store);
 int dc_resident_update(struct dc_memory *m, struct dc_store *store, const struct dc_meta *h,
-		       const unsigned char *arena, struct dc_ms_stats *s);
+		       const unsigned char *arena, struct dc_ms_stats *s, const struct rusage *before);
 int dc_service_main(void);
 #endif
