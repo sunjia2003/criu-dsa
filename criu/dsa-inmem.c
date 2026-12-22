@@ -349,6 +349,23 @@ static int clear_gap(int fd, const struct view *old, const struct dc_extent *e, 
 	return fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, start - e->base, end - start);
 }
 
+/* A growing heap keeps its offsets. Resize in place unless the changed
+ * tail contains another old/new owner (a real merge/split). */
+static bool can_resize(const struct view *old, const struct view *v, const struct dc_extent *p,
+		       const struct dc_extent *e)
+{
+	struct dc_extent *next;
+
+	if (!p || p->base != e->base || p->limit == e->limit)
+		return false;
+	if (p->limit < e->limit) {
+		next = lookup(old, e, p->limit);
+		return !next || next->start >= e->limit;
+	}
+	next = lookup(v, e, e->limit);
+	return !next || next->start >= p->limit;
+}
+
 static int sparse(struct dc_memory *m, const struct view *old, const struct view *v)
 {
 	size_t i = 0;
@@ -356,14 +373,25 @@ static int sparse(struct dc_memory *m, const struct view *old, const struct view
 
 	while (i < m->nr) {
 		struct dc_extent *e = &m->runs[i].e;
-		bool reuse = same_vma(e, lookup(old, e, e->base));
+		const struct dc_extent *p = lookup(old, e, e->base);
+		bool resize = can_resize(old, v, p, e);
+		bool reuse = resize || same_vma(e, p);
 		uint64_t pos = e->base;
 		int fd;
 
-		vma_name(name, e);
-		fd = backing(m->dir, name, reuse, e->limit - e->base);
+		vma_name(name, resize ? p : e);
+		fd = backing(m->dir, name, reuse, (resize ? p->limit : e->limit) - e->base);
 		if (fd < 0)
 			return -1;
+		if (resize) {
+			char target[96];
+
+			/* The final sweep drops the old name. Never overwrite a
+			 * pre-existing target in the store. */
+			vma_name(target, e);
+			if (linkat(m->dir, name, m->dir, target, 0) || ftruncate(fd, e->limit - e->base))
+				return finish_file(fd, -1);
+		}
 		do {
 			struct dc_run *r = &m->runs[i++];
 			uint64_t len = r->e.end - r->e.start;

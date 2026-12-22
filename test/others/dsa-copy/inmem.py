@@ -62,7 +62,7 @@ def payload(key, generation):
     return struct.pack('=4Q', *key, generation) * (PAGE // 32)
 
 
-def apply(lib, folder, layout, old, new, number, split=False, fail=False):
+def apply(lib, folder, layout, old, new, number, split=False, fail=False, limit=32):
     store = Store()
     assert lib.dc_memory_open(store, layout.encode(), os.fsencode(folder)) == 0
     other = Store()
@@ -70,7 +70,7 @@ def apply(lib, folder, layout, old, new, number, split=False, fail=False):
     try:
         for k in sorted(new, reverse=True):
             kind, ident, addr = k
-            base, end = (addr // 8 * 8, addr // 8 * 8 + 8) if split else (0, 32)
+            base, end = (addr // 8 * 8, addr // 8 * 8 + 8) if split else (0, limit)
             e = Extent(kind, ident, base * PAGE, end * PAGE, addr * PAGE, (addr + 1) * PAGE, 0)
             data = None if new[k] == old.get(k) else new[k]
             assert lib.dc_memory_add(store, e, data) == 0
@@ -140,13 +140,18 @@ def test(lib, folder, layout):
         old = new
     apply(lib, folder, layout, old, {}, 105)
     apply(lib, folder, layout, {}, inserted, 106)
+    # Growing and shrinking a tail must preserve unmodified pages in place.
+    before = {p.stat().st_ino for p in folder.iterdir() if p.name != 'index'}
+    for generation, limit in ((107, 33), (108, 17)):
+        assert apply(lib, folder, layout, inserted, inserted, generation, limit=limit) == 0
+        assert before == {p.stat().st_ino for p in folder.iterdir() if p.name != 'index'}
     # Missing physical backing after publication must not yield a valid index.
     next(p for p in folder.iterdir() if p.name != 'index').unlink()
-    apply(lib, folder, layout, inserted, inserted, 107, fail=True)
+    apply(lib, folder, layout, inserted, inserted, 109, limit=17, fail=True)
     assert not (folder / 'index').exists()
     assert (folder / 'index.next').exists()
     assert lib.dc_memory_open(Store(), layout.encode(), os.fsencode(folder)) == -1
-    print(layout, 'PASS: 106 generations, including 101 mixed edits; invalid parent and missing file rejected')
+    print(layout, 'PASS: 108 generations, including 101 mixed edits; invalid parent and missing file rejected')
 
 
 def main():
