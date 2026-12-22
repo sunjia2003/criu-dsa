@@ -62,6 +62,9 @@ static struct {
 	struct dc_config cfg;
 	struct dc_result result;
 	struct dc_memory memory;
+	struct dc_key key;
+	struct dc_meta *meta;
+	bool resident;
 	struct dc_identity parent, current;
 	struct dc_image *head, *tail;
 	u32 cursor, ntasks;
@@ -289,6 +292,9 @@ static int external_arena(void)
 	if (fcntl(dc.owner, F_SETFD, FD_CLOEXEC) || fcntl(dc.lease, F_SETFD, FD_CLOEXEC) ||
 	    fcntl(dc.fd, F_SETFD, FD_CLOEXEC))
 		return -1;
+	if (dc.resident && !epoch)
+		return -1;
+	dc.key = (struct dc_key){ dc_ms_id(task), dc_ms_id(id), generation, epoch };
 	pr_info("DSA_COPY_LEASE task=%s generation=%lu epoch=%lu id=%s\n", task, generation, epoch, id);
 	return 0;
 }
@@ -296,16 +302,14 @@ static int external_arena(void)
 static int prepare_arena(void)
 {
 	bool external = getenv("CRIU_DSA_ARENA_FD") != NULL;
-	unsigned long meta = 88UL << 20;
 	char *line = NULL;
 	size_t len = 0;
 	FILE *maps;
 
-	if (getenv("CRIU_DSA_FG_META_REGION_BYTES") &&
-	    (read_number("CRIU_DSA_FG_META_REGION_BYTES", 512UL << 20, &meta) || meta < (32UL << 20)))
-		return -1;
 	dc.next = DC_DATA_OFFSET;
-	dc.limit = DC_ARENA_BYTES - 4096 - (8UL << 20) - ((meta + 4095) & ~4095UL);
+	dc.limit = dc_meta_offset();
+	if (!dc.limit || (dc.resident && !external))
+		return -1;
 	if (external) {
 		if (external_arena()) {
 			pr_err("Invalid DSA shared arena lease\n");
@@ -467,6 +471,12 @@ int dc_begin(pid_t pid)
 	const char *mode = getenv("CRIU_DSA_COPY"), *batch = getenv("CRIU_DSA_BATCH");
 	const char *layout = getenv("CRIU_DSA_INMEM"), *dir = getenv("CRIU_DSA_INMEM_DIR");
 
+	const char *service = getenv("CRIU_DSA_MEMORY_SERVICE");
+
+	if (service && strcmp(service, "0") &&
+	    (strcmp(service, "1") || !layout || (strcmp(layout, "packed") && strcmp(layout, "sparse")) ||
+	     !dir || !mode || strcmp(mode, "1")))
+		return -1;
 	if (((layout && strcmp(layout, "off")) || dir) && ((!mode && !batch) || (mode && !strcmp(mode, "0")))) {
 		pr_err("CRIU_DSA_INMEM requires Shared Buffer capture\n");
 		return -1;
@@ -507,7 +517,11 @@ int dc_begin(pid_t pid)
 	}
 	if (dc_copying) {
 #if defined(__x86_64__) && !defined(__ILP32__)
-		if (dc_memory_open(&dc.memory, layout, dir)) {
+		dc.resident = service && !strcmp(service, "1");
+		if (dc.resident) {
+			dc.memory.layout = !strcmp(layout, "packed") ? DC_MEM_PACKED : DC_MEM_SPARSE;
+			dc.memory.dir = -1;
+		} else if (dc_memory_open(&dc.memory, layout, dir)) {
 			pr_perror("Cannot open CRIU_DSA_INMEM store (off, sparse or packed)");
 			return -1;
 		}
@@ -925,6 +939,26 @@ static int publish_inventory(int dir)
 	return 0;
 }
 
+static int stage_memory_image(struct dc_image *im);
+
+static int describe_capture(void)
+{
+	struct dc_image *im;
+	struct dc_meta *h = dc.arena + dc.limit;
+	u64 start = dc_now();
+
+	dc.meta = h;
+	*h = (struct dc_meta){ .version = DC_MS_VERSION, .key = dc.key, .layout = dc.memory.layout,
+		.frozen_ns = dc.frozen, .thaw_ns = dc.thaw, .stage_begin_ns = start };
+	for (im = dc.head; im; im = im->next)
+		if (stage_memory_image(im))
+			return -1;
+	if (dc_stage(&dc.memory, dc.arena, dc.limit, dc.result.bytes))
+		return -1;
+	h->stage_end_ns = dc_now();
+	return 0;
+}
+
 int dc_publish(void)
 {
 	struct dc_image *im;
@@ -932,6 +966,8 @@ int dc_publish(void)
 
 	if (!dc.thaw || dc.thaw < dc.frozen || !dc.frozen || dc.invalid ||
 	    (dc_copying && dc.next - DC_DATA_OFFSET != dc.result.bytes))
+		goto fail;
+	if (dc.resident && describe_capture())
 		goto fail;
 	for (im = dc.head; im; im = im->next)
 		if (write_image(im))
@@ -1035,6 +1071,20 @@ int dc_complete(int error)
 {
 	int dir;
 
+	if (!error && dc.resident) {
+		struct dc_meta *h = dc.meta;
+
+		h->current = dc.current;
+		h->parent = dc.parent;
+		h->inventory_ns = dc.published;
+		h->incremental = dc.incremental;
+		h->parent_generation = dc.incremental ? dc.key.generation - 1 : 0;
+		h->magic = DC_MS_MAGIC;
+		pr_msg("DSA_INMEM staged=1 generation=%llu epoch=%llu coverage=%llu ranges=%llu\n",
+		       (unsigned long long)dc.key.generation, (unsigned long long)dc.key.epoch,
+		       (unsigned long long)h->coverage_count, (unsigned long long)h->range_count);
+		return 0;
+	}
 	if (!error)
 		return update_memory();
 	dir = get_service_fd(IMG_FD_OFF);

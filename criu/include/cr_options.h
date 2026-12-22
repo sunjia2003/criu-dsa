@@ -140,6 +140,7 @@ enum criu_mode {
 	CR_CPUINFO_CHECK,
 	CR_EXEC_DEPRECATED,
 	CR_SHOW_DEPRECATED,
+	CR_DSA_MEMORY_SERVICE,
 };
 
 struct cr_options {

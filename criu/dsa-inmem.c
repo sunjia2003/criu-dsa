@@ -543,3 +543,64 @@ out:
 	free(old.extents);
 	return ret;
 }
+
+/* Describe the immutable capture without borrowing any backing from the
+ * service. Sort once here since private and shmem IDs can be interleaved. */
+int dc_stage(struct dc_memory *m, void *arena, uint64_t off, uint64_t bytes)
+{
+	struct dc_meta *h = arena + off;
+	struct dc_extent *cov = (void *)(h + 1);
+	struct dc_update_range *ranges, *last = NULL;
+	uint64_t i, nr = 0, present = 0;
+
+	if (!off || off > DC_MS_END - sizeof(*h))
+		return invalid(ENOSPC);
+	if (m->nr)
+		qsort(m->runs, m->nr, sizeof(*m->runs), run_cmp);
+	for (i = 0; i < m->nr; i++) {
+		struct dc_extent e = m->runs[i].e;
+		struct dc_extent *p = nr ? cov + nr - 1 : NULL;
+
+		if (!valid(p, &e))
+			return invalid(EINVAL);
+		e.offset = 0;
+		if (m->runs[i].data) {
+			e.offset = (uintptr_t)m->runs[i].data - (uintptr_t)arena;
+			if (!e.offset || e.offset >= off || e.end - e.start > off - e.offset)
+				return invalid(EINVAL);
+			present += e.end - e.start;
+		}
+		if (same_vma(p, &e) && p->end == e.start &&
+		    ((!p->offset && !e.offset) || (p->offset && p->offset + p->end - p->start == e.offset)))
+			p->end = e.end;
+		else {
+			if (nr >= (DC_MS_END - off - sizeof(*h)) / sizeof(*cov))
+				return invalid(ENOSPC);
+			cov[nr++] = e;
+		}
+	}
+	if (present != bytes)
+		return invalid(EINVAL);
+	h->present_bytes = present;
+	h->coverage_count = nr;
+	ranges = (void *)(cov + nr);
+	h->ranges_offset = (char *)ranges - (char *)arena;
+	h->range_count = 0;
+	for (i = 0; i < nr; i++) {
+		const struct dc_extent *e = &cov[i];
+
+		if (!e->offset)
+			continue;
+		if (last && m->layout == DC_MEM_PACKED && last->type == e->type && last->id == e->id &&
+		    last->address + last->length == e->start && last->raw_offset + last->length == e->offset) {
+			last->length += e->end - e->start;
+			continue;
+		}
+		if (h->range_count >= (DC_MS_END - h->ranges_offset) / sizeof(*ranges))
+			return invalid(ENOSPC);
+		last = ranges + h->range_count++;
+		*last = (struct dc_update_range){ e->type, e->id, e->start, e->offset, e->end - e->start };
+	}
+	h->meta_bytes = h->ranges_offset - off + h->range_count * sizeof(*ranges);
+	return 0;
+}

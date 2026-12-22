@@ -1,0 +1,169 @@
+/* One memory-only worker per CDP task. The control channel carries one
+ * APPLY/DONE pair per committed generation. No payload crosses the socket. */
+#include <errno.h>
+#include <limits.h>
+#include <sched.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "dsa-inmem.h"
+#include "types.h"
+#include "dsa-copy-abi.h"
+
+static uint64_t now_ns(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static uint64_t cpu_us(const struct rusage *r)
+{
+	return (uint64_t)(r->ru_utime.tv_sec + r->ru_stime.tv_sec) * 1000000 +
+	       r->ru_utime.tv_usec + r->ru_stime.tv_usec;
+}
+
+static int env_fd(const char *name)
+{
+	const char *s = getenv(name);
+	char *end;
+	long n;
+
+	if (!s)
+		return -1;
+	n = strtol(s, &end, 10);
+	return *end || n < 3 || n > INT_MAX ? -1 : (int)n;
+}
+
+static int apply(struct dc_memory *m, const unsigned char *arena, const struct dc_meta *h, struct dc_ms_stats *s)
+{
+	const struct dc_extent *c = (const void *)(h + 1);
+	const struct dc_update_range *r = (const void *)(arena + h->ranges_offset);
+	uint64_t i, j = 0, used = 0, bytes = 0;
+	const uint64_t off = (const unsigned char *)h - arena;
+
+	if (h->present_bytes > off - DC_DATA_OFFSET)
+		return -1;
+
+	/* Each present run must be covered exactly once in this whole-page mode. */
+	for (i = 0; i < h->coverage_count; i++) {
+		const void *data = NULL;
+		uint64_t n = c[i].end - c[i].start;
+
+		if (c[i].offset) {
+			if (c[i].offset < DC_DATA_OFFSET || c[i].offset % 4096 || j >= h->range_count || r[j].type != c[i].type || r[j].id != c[i].id ||
+			    r[j].address + used != c[i].start || r[j].raw_offset + used != c[i].offset ||
+			    n > r[j].length - used || c[i].offset >= off ||
+			    n > off - c[i].offset)
+				return -1;
+			data = arena + c[i].offset;
+			bytes += n;
+			used += n;
+			if (used == r[j].length) {
+				j++;
+				used = 0;
+			}
+		}
+		if (dc_memory_add(m, c[i], data))
+			return -1;
+	}
+	if (used || j != h->range_count || bytes != h->present_bytes)
+		return -1;
+	if (dc_memory_update(m, h->incremental ? &h->parent : NULL, &h->current))
+		return -1;
+	s->coverage_count = h->coverage_count;
+	s->range_count = h->range_count;
+	s->meta_bytes = h->meta_bytes;
+	s->full_bytes = m->total;
+	s->present_bytes = m->present;
+	s->parent_bytes = m->inherited;
+	s->moved_bytes = m->moved;
+	s->inserted_bytes = m->inserted;
+	s->removed_bytes = m->removed;
+	return 0;
+}
+
+int dc_service_main(void)
+{
+	int fd = env_fd("CRIU_DSA_ARENA_FD"), control = env_fd("CRIU_DSA_MEMORY_SERVICE_CONTROL_FD");
+	const char *layout = getenv("CRIU_DSA_INMEM"), *dir = getenv("CRIU_DSA_INMEM_DIR");
+	const uint64_t off = dc_meta_offset();
+	struct dc_key last = { dc_ms_id(getenv("CRIU_DSA_ARENA_TASK")), dc_ms_id(getenv("CRIU_DSA_ARENA_ID")), 0, 0 };
+	struct dc_packet p = { .magic = DC_MS_MAGIC, .version = DC_MS_VERSION, .op = DC_STARTED, .key = last };
+	struct dc_identity identity = {};
+	struct stat st;
+	const unsigned char *arena;
+	struct dc_memory m;
+	int ret = -1;
+
+	if (fd < 0 || control < 0 || !off || !last.task || !last.arena || fstat(fd, &st) ||
+	    st.st_size != (4LL << 30) || !S_ISREG(st.st_mode) || dc_memory_open(&m, layout, dir) || !m.layout)
+		return -1;
+	arena = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+	if (arena == MAP_FAILED)
+		goto out;
+	p.offset = off;
+	if (send(control, &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p))
+		goto out;
+	for (;;) {
+		struct rusage before, after;
+		struct dc_ms_stats *s = &p.stats;
+		const struct dc_meta *h = (const void *)(arena + off);
+		ssize_t n = recv(control, &p, sizeof(p), MSG_TRUNC);
+
+		if (!n) {
+			ret = 0;
+			break;
+		}
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n != sizeof(p) || p.magic != DC_MS_MAGIC || p.version != DC_MS_VERSION ||
+		    p.op != DC_APPLY || p.offset != off || p.key.task != last.task || p.key.arena != last.arena ||
+		    (last.generation && p.key.generation != last.generation + 1) || p.key.epoch == last.epoch)
+			break;
+		memset(s, 0, sizeof(*s));
+		s->update_begin_ns = now_ns();
+		if (getrusage(RUSAGE_THREAD, &before))
+			break;
+		p.op = DC_DONE;
+		p.error = EPROTO;
+		if (dc_meta_valid(h, off) && !memcmp(&p.key, &h->key, sizeof(p.key)) && h->layout == m.layout &&
+		    h->current.inode && h->current.proc && h->inventory_ns &&
+		    (!h->incremental || (last.generation == h->parent_generation &&
+					  !memcmp(&h->parent, &identity, sizeof(identity))))) {
+			errno = 0;
+			if (apply(&m, arena, h, s))
+				p.error = errno ?: EINVAL;
+			else {
+				p.error = 0;
+				last = h->key;
+				identity = h->current;
+			}
+		}
+		s->service_pid = getpid();
+		s->service_cpu = sched_getcpu();
+		if (getrusage(RUSAGE_THREAD, &after))
+			break;
+		s->update_cpu_ns = (cpu_us(&after) - cpu_us(&before)) * 1000;
+		s->minor_faults = after.ru_minflt - before.ru_minflt;
+		s->major_faults = after.ru_majflt - before.ru_majflt;
+		s->update_end_ns = now_ns();
+		if (send(control, &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p) || p.error)
+			break;
+		dc_memory_close(&m);
+		if (dc_memory_open(&m, layout, dir))
+			break;
+	}
+out:
+	if (arena != MAP_FAILED)
+		munmap((void *)arena, st.st_size);
+	dc_memory_close(&m);
+	return ret;
+}

@@ -4,19 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/* Private to the dump host. No change to disk images or the parasite ABI. */
-enum dc_layout { DC_MEM_OFF, DC_MEM_SPARSE, DC_MEM_PACKED };
-
-struct dc_identity {
-	uint64_t proc, device, inode;
-};
-
-struct dc_extent {
-	uint64_t type, id;    /* pagemap kind and mm/shmem image id */
-	uint64_t base, limit; /* actual VMA bounds */
-	uint64_t start, end;  /* covered interval; no implicit zero pages */
-	uint64_t offset;
-};
+#include "dsa-memory-service.h"
 
 struct dc_run {
 	struct dc_extent e;
@@ -36,4 +24,6 @@ int dc_memory_add(struct dc_memory *m, struct dc_extent e, const void *data);
 int dc_memory_update(struct dc_memory *m, const struct dc_identity *parent, const struct dc_identity *current);
 void dc_memory_close(struct dc_memory *m);
 
+int dc_stage(struct dc_memory *m, void *arena, uint64_t off, uint64_t bytes);
+int dc_service_main(void);
 #endif

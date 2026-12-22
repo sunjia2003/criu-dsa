@@ -33,6 +33,7 @@
 #include "tty.h"
 #include "file-lock.h"
 #include "cr-service.h"
+#include "dsa-inmem.h"
 #include "plugin.h"
 #include "criu-log.h"
 #include "util.h"
@@ -65,6 +66,7 @@ struct {
 	{ "check", CR_CHECK },
 	{ "page-server", CR_PAGE_SERVER },
 	{ "service", CR_SERVICE },
+	{ "dsa-memory-service", CR_DSA_MEMORY_SERVICE },
 	{ "swrk", CR_SWRK },
 	{ "dedup", CR_DEDUP },
 	{ "exec", CR_EXEC_DEPRECATED },
@@ -178,6 +180,9 @@ int main(int argc, char *argv[], char *envp[])
 	 * different pid namespaces are sharing the same network namespace.
 	 */
 	util_init();
+	/* The memory-only worker uses inherited descriptors, no ptrace or images. */
+	if (opts.mode == CR_DSA_MEMORY_SERVICE)
+		return argc != optind + 1 || dc_service_main() != 0;
 	if (opts.mode == CR_SWRK) {
 		if (argc != optind + 2) {
 			fprintf(stderr, "Usage: criu swrk <fd>\n");
