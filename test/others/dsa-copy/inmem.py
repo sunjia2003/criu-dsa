@@ -87,7 +87,7 @@ def apply(lib, folder, layout, old, new, number, split=False, fail=False, limit=
         assert store.inherited == sum(x == old.get(k) for k, x in new.items()) * PAGE
         if layout == 'packed':
             a = {k: i for i, k in enumerate(sorted(old))}
-            moved = sum(a[k] != i for i, k in enumerate(sorted(new)) if k in a)
+            moved = sum(a[k] != i for i, k in enumerate(sorted(new)) if k in a and new[k] == old[k])
             assert store.moved == moved * PAGE, (number, store.moved, moved)
         actual = {}
         names = {'index', 'pages'} if layout == 'packed' else {'index'}
@@ -158,6 +158,10 @@ def main():
     assert __debug__
     with tempfile.TemporaryDirectory() as build:
         lib = library(build)
+        byte = Path(build) / 'byte'
+        subprocess.run(['cc', '-D_GNU_SOURCE', '-O2', '-Wall', '-Wextra', '-Werror',
+                        '-iquote', ROOT, '-iquote', ROOT / 'criu/include',
+                        ROOT / 'test/others/dsa-copy/inmem-byte.c', '-o', byte], check=True)
         assert lib.dc_memory_open(Store(), None, None) == 0
         assert lib.dc_memory_open(Store(), b'off', None) == 0
         assert lib.dc_memory_open(Store(), b'unknown', None) == -1
@@ -165,6 +169,8 @@ def main():
         for layout in ('sparse', 'packed'):
             with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
                 test(lib, Path(tmp), layout)
+            with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
+                subprocess.run([byte, layout, tmp], check=True)
 
 
 if __name__ == '__main__':

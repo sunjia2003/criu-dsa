@@ -42,14 +42,15 @@ static int env_fd(const char *name)
 	return *end || n < 3 || n > INT_MAX ? -1 : (int)n;
 }
 
-static int apply(struct dc_memory *m, const unsigned char *arena, const struct dc_meta *h, struct dc_ms_stats *s)
+static int apply(struct dc_memory *m, struct dc_store *store, const unsigned char *arena,
+		 const struct dc_meta *h, struct dc_ms_stats *s)
 {
 	const struct dc_extent *c = (const void *)(h + 1);
 	const struct dc_update_range *r = (const void *)(arena + h->ranges_offset);
 	uint64_t i, j = 0, used = 0, bytes = 0;
 	const uint64_t off = (const unsigned char *)h - arena;
 
-	if (h->present_bytes > off - DC_DATA_OFFSET)
+	if (off < DC_DATA_OFFSET || h->present_bytes > off - DC_DATA_OFFSET)
 		return -1;
 
 	/* Each present run must be covered exactly once in this whole-page mode. */
@@ -58,10 +59,11 @@ static int apply(struct dc_memory *m, const unsigned char *arena, const struct d
 		uint64_t n = c[i].end - c[i].start;
 
 		if (c[i].offset) {
-			if (c[i].offset < DC_DATA_OFFSET || c[i].offset % 4096 || j >= h->range_count || r[j].type != c[i].type || r[j].id != c[i].id ||
+			if (c[i].offset < DC_DATA_OFFSET || c[i].offset % 4096 || j >= h->range_count ||
+			    r[j].type != c[i].type || r[j].id != c[i].id ||
 			    r[j].address + used != c[i].start || r[j].raw_offset + used != c[i].offset ||
 			    n > r[j].length - used || c[i].offset >= off ||
-			    n > off - c[i].offset)
+			    n > off - c[i].offset || c[i].offset + n > DC_DATA_OFFSET + h->present_bytes)
 				return -1;
 			data = arena + c[i].offset;
 			bytes += n;
@@ -76,7 +78,7 @@ static int apply(struct dc_memory *m, const unsigned char *arena, const struct d
 	}
 	if (used || j != h->range_count || bytes != h->present_bytes)
 		return -1;
-	if (dc_memory_update(m, h->incremental ? &h->parent : NULL, &h->current))
+	if (dc_resident_update(m, store, h, arena, s))
 		return -1;
 	s->coverage_count = h->coverage_count;
 	s->range_count = h->range_count;
@@ -101,11 +103,17 @@ int dc_service_main(void)
 	struct stat st;
 	const unsigned char *arena;
 	struct dc_memory m;
+	struct dc_store *store;
 	int ret = -1;
 
 	if (fd < 0 || control < 0 || !off || !last.task || !last.arena || fstat(fd, &st) ||
 	    st.st_size != (4LL << 30) || !S_ISREG(st.st_mode) || dc_memory_open(&m, layout, dir) || !m.layout)
 		return -1;
+	store = dc_store_create(&m);
+	if (!store) {
+		dc_memory_close(&m);
+		return -1;
+	}
 	arena = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
 	if (arena == MAP_FAILED)
 		goto out;
@@ -139,13 +147,22 @@ int dc_service_main(void)
 		    (!h->incremental || (last.generation == h->parent_generation &&
 					  !memcmp(&h->parent, &identity, sizeof(identity))))) {
 			errno = 0;
-			if (apply(&m, arena, h, s))
+			if (apply(&m, store, arena, h, s))
 				p.error = errno ?: EINVAL;
 			else {
 				p.error = 0;
 				last = h->key;
 				identity = h->current;
 			}
+		}
+		/* No live reference to the leased capture may survive DONE. */
+		{
+			uint64_t start = now_ns();
+
+			if (m.nr)
+				memset(m.runs, 0, m.nr * sizeof(*m.runs));
+			m = (struct dc_memory){ .dir = m.dir, .layout = m.layout, .runs = m.runs, .cap = m.cap };
+			s->cleanup_ns += now_ns() - start;
 		}
 		s->service_pid = getpid();
 		s->service_cpu = sched_getcpu();
@@ -157,11 +174,10 @@ int dc_service_main(void)
 		s->update_end_ns = now_ns();
 		if (send(control, &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p) || p.error)
 			break;
-		dc_memory_close(&m);
-		if (dc_memory_open(&m, layout, dir))
-			break;
+
 	}
 out:
+	dc_store_destroy(store);
 	if (arena != MAP_FAILED)
 		munmap((void *)arena, st.st_size);
 	dc_memory_close(&m);
