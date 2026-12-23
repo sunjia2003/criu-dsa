@@ -655,7 +655,7 @@ static int emit(struct scan_worker *w, struct dc_image *im)
 			return -1;
 	}
 	dc_switch(DC_SCAN);
-	return 0;
+	return dc_publish_block(im);
 }
 
 int dc_scan_vma(struct dc_scan **pool, struct pstree_item *item, struct vma_area *vma,

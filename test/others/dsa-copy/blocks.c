@@ -1,5 +1,5 @@
 /* Exercise the production worker handoff, ordered emit and final task merge.
- * Only pagemap input and CRIU diagnostics are simulated. */
+ * Pagemap input, Compel transport and CRIU diagnostics are simulated. */
 #include <assert.h>
 #include "criu/mem.c"
 #define inherited_fd dc_test_inherited_fd
@@ -17,6 +17,62 @@ void print_on_level(unsigned int level, const char *format, ...)
 
 void cnt_add(int c, unsigned long val)
 {
+}
+
+static unsigned calls, sends, syncs, prefix;
+static struct dc_task first_tasks[DC_WINDOW];
+static int failed_socket = -1;
+
+int compel_rpc_call(unsigned int cmd, struct parasite_ctl *ctl)
+{
+	struct dc_image *im = (void *)ctl;
+	struct dc_header *h = dc.arena;
+
+	assert(cmd == PARASITE_CMD_DSA_COPY && !calls++);
+	prefix = im->pipe.rpc->streaming ? h->progress - im->first : 0;
+	assert(prefix <= DC_WINDOW);
+	memcpy(first_tasks, dc.arena + DC_TASK_OFFSET + im->first * sizeof(struct dc_task),
+	       prefix * sizeof(struct dc_task));
+	return 0;
+}
+
+int compel_util_send_fd(struct parasite_ctl *ctl, int fd)
+{
+	assert(calls == 1 && !sends++);
+	return failed_socket < 0 ? 0 : -1;
+}
+
+int compel_rpc_sock(struct parasite_ctl *ctl)
+{
+	return failed_socket;
+}
+
+int compel_rpc_sync(unsigned int cmd, struct parasite_ctl *ctl)
+{
+	struct dc_image *im = (void *)ctl;
+	struct dc_header *h = dc.arena;
+	struct dc_rpc *a = im->pipe.rpc;
+	struct dc_task *tasks = dc.arena + DC_TASK_OFFSET;
+	unsigned i;
+
+	assert(sends == 1 && !syncs++);
+	assert(a->first == im->first && a->offset == im->offset);
+	if (a->streaming) {
+		assert(!memcmp(tasks + im->first, first_tasks, prefix * sizeof(*tasks)));
+		assert(h->desc_count == 0 && (h->progress & DC_PROGRESS_MASK) == dc.ntasks);
+		assert(a->count == DC_TASK_BYTES / sizeof(*tasks) - im->first);
+		assert(a->length == dc.limit - im->offset);
+		if (h->progress & DC_PROGRESS_CANCEL)
+			return -1;
+		assert(h->progress & DC_PROGRESS_DONE);
+	} else {
+		assert(!h->progress && a->count == dc.ntasks - im->first && a->length == im->length);
+	}
+	for (i = im->first; i < dc.ntasks; i++) {
+		a->result.completed++;
+		a->result.bytes += tasks[i].copy_len;
+	}
+	return 0;
 }
 
 #define BASE (0x20000000UL)
@@ -92,11 +148,12 @@ static int check_stack(struct pstree_item *item, VmaEntry *e)
 	return !!errors;
 }
 
-static void check_blocks(struct pstree_item *item, VmaEntry *e, bool parent)
+static void check_blocks(struct pstree_item *item, VmaEntry *e, bool parent, bool stream)
 {
 	struct dc_scan *pool = NULL;
 	struct vma_area vma = { .e = e };
 	struct dc_image im = {};
+	struct dc_rpc rpc;
 	struct dc_task *tasks;
 	pmc_t old = {};
 	unsigned int i, n = 0, task = 0, written = 0, inherited = 0;
@@ -106,11 +163,20 @@ static void check_blocks(struct pstree_item *item, VmaEntry *e, bool parent)
 	dc.arena = calloc(1, DC_DATA_OFFSET);
 	assert(dc.arena);
 	dc.limit = UINT32_MAX;
+	dc.pipeline = stream;
+	dc.cfg.nr_wq = 4;
+	dc.cfg.move_max = DC_MOVE_MAX;
+	dc_copying = dc_scan_stats.fixed_edges = true;
+	calls = sends = syncs = 0;
+	dc_private_begin(&im, (void *)&im, &rpc);
 	tasks = dc.arena + DC_TASK_OFFSET;
 	pmc_init(&old, 0, NULL, SCAN_PAGES * PAGE_SIZE);
 	assert(!dc_scan_vma(&pool, item, &vma, NULL, parent, &im));
 	assert(pool->count == 2 && pool->worker[0].counts.blocks == 2 && pool->worker[1].counts.blocks == 2);
-	assert(!dc_scan_close(pool));
+	assert(!dc_private_finish(&im, pool, 0));
+	assert(calls == 1 && sends == 1 && syncs == 1 && im.pipe.active == stream);
+	if (stream)
+		assert(im.pipe.blocks_after_start == 3 && im.pipe.publish_count > 1);
 	for (i = 0; i < PAGES; i++) {
 		u64 addr = BASE + i * PAGE_SIZE;
 		struct page_info info = {};
@@ -132,8 +198,13 @@ static void check_blocks(struct pstree_item *item, VmaEntry *e, bool parent)
 				assert(im.ranges[n - 1].address + im.ranges[n - 1].length < addr ||
 				       im.ranges[n - 1].flags != flags);
 			if (flags & PE_PRESENT) {
-				assert(task < dc.ntasks && tasks[task].src_addr == addr && tasks[task].copy_len == r->length);
-				task++;
+				u32 bytes = 0;
+
+				do {
+					assert(task < dc.ntasks && tasks[task].src_addr == addr + bytes);
+					bytes += tasks[task++].copy_len;
+				} while (stream && bytes < r->length);
+				assert(bytes == r->length);
 			}
 		}
 		if (i && i % SCAN_PAGES == 0 && r->address < addr)
@@ -152,6 +223,66 @@ static void check_blocks(struct pstree_item *item, VmaEntry *e, bool parent)
 	pmc_fini(&old);
 	free(im.ranges);
 	free(dc.arena);
+}
+
+/* Different task and byte thresholds, a nonzero global task offset, DONE
+ * with/without new tasks, and failure after starting the one live RPC. */
+static void check_terminal(void)
+{
+	enum { EMPTY, SMALL, COUNT, TAIL, CANCEL, FD_ERROR } test;
+	const u32 span = DC_MOVE_MAX * DC_WINDOW;
+
+	for (test = EMPTY; test <= FD_ERROR; test++) {
+		struct dc_image im = { .first = 2, .offset = DC_DATA_OFFSET + PAGE_SIZE };
+		struct dc_rpc rpc;
+		struct dc_header *h;
+		unsigned i;
+		int sk[2], ret;
+
+		dc = (typeof(dc)){ .arena = calloc(1, DC_DATA_OFFSET), .limit = UINT32_MAX,
+				   .pipeline = true, .ntasks = im.first, .next = im.offset,
+				   .cfg = { .nr_wq = 4, .move_max = DC_MOVE_MAX } };
+		h = dc.arena;
+		assert(h);
+		im.pipe.published_end = im.first;
+		calls = sends = syncs = 0;
+		dc_private_begin(&im, (void *)&im, &rpc);
+		assert(!dc_append(&im, 0, 0, PE_PARENT));
+		if (test == COUNT) {
+			for (i = 0; i < DC_WINDOW; i++)
+				assert(!dc_append(&im, BASE + 2 * i * PAGE_SIZE, BASE + 2 * i * PAGE_SIZE, PE_PRESENT));
+		} else if (test != EMPTY) {
+			assert(!dc_append_range(&im, BASE, BASE, PE_PRESENT, test == SMALL ? PAGE_SIZE : span));
+		}
+		if (test == FD_ERROR) {
+			assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sk));
+			failed_socket = sk[0];
+			close(sk[1]);
+		}
+		ret = dc_publish_block(&im);
+		assert(!!ret == (test == FD_ERROR));
+		if (test == TAIL) {
+			assert(!dc_append(&im, BASE + span, BASE + span, PE_PRESENT));
+			assert(!dc_publish_block(&im));
+			assert(im.nr == 2 && im.ranges[1].length == span + PAGE_SIZE);
+		}
+		ret = dc_private_finish(&im, NULL, ret || test == CANCEL);
+		assert(!!ret == (test >= CANCEL));
+		assert(calls == 1 && sends == 1 && syncs == (test != FD_ERROR));
+		if (test == FD_ERROR) {
+			close(sk[0]);
+			failed_socket = -1;
+		} else if (test == CANCEL) {
+			assert(h->progress & DC_PROGRESS_CANCEL);
+		} else {
+			assert(h->desc_count == dc.ntasks && h->data_bytes == PAGE_SIZE + im.length);
+			assert(im.pipe.publish_count == (test == COUNT ? 1 : test == TAIL ? 2 : 0));
+			assert(im.pipe.last_bytes == (test == TAIL ? PAGE_SIZE : 0));
+		}
+		free(im.ranges);
+		free(dc.arena);
+	}
+	puts("Host publication, serial fallback, cancellation and FD failure passed");
 }
 
 int main(void)
@@ -185,10 +316,14 @@ int main(void)
 	input[37] = 0;
 	input[3 * SCAN_PAGES] = PAGE_IS_GUARD;
 	input[2 * SCAN_PAGES - 45] = PAGE_IS_GUARD;
-	check_blocks(item, &e, true);
-	check_blocks(item, &e, false);
+	check_blocks(item, &e, true, false);
+	check_blocks(item, &e, false, false);
+	check_blocks(item, &e, true, true);
+	check_blocks(item, &e, false, true);
 	use_pread = true;
-	check_blocks(item, &e, true);
+	check_blocks(item, &e, true, false);
+	check_blocks(item, &e, true, true);
+	check_terminal();
 	free(item);
 	return errors;
 }

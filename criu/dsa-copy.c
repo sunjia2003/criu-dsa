@@ -14,6 +14,7 @@
 #include <linux/memfd.h>
 #include <time.h>
 #include <sched.h>
+#include <poll.h>
 #include <unistd.h>
 
 #include "types.h"
@@ -45,6 +46,19 @@ struct dc_vma {
 	u64 start, end;
 };
 
+/* Only the host main thread publishes. The parasite observes the progress
+ * word and immutable prefixes of the task table, never this private state. */
+struct dc_pipeline {
+	struct parasite_ctl *ctl;
+	struct dc_rpc *rpc;
+	bool enabled, active;
+	int host_cpu;
+	u32 published_end, published_bytes, publish_count, first_tasks, first_bytes, last_bytes, blocks_after_start;
+	u64 scan_begin, scan_end, scan_close_end;
+	u64 first_publish, last_publish, rpc_start, sync_begin, rpc_sync_end;
+	struct dc_result result;
+};
+
 struct dc_image {
 	struct dc_image *next;
 	struct dc_range *ranges;
@@ -54,6 +68,7 @@ struct dc_image {
 	int type;
 	enum dc_phase origin;
 	u32 nr, capacity, first, offset, length;
+	struct dc_pipeline pipe;
 };
 
 static struct {
@@ -67,10 +82,10 @@ static struct {
 	struct rusage front_begin;
 	struct dc_key key;
 	struct dc_meta *meta;
-	bool resident;
+	bool resident, pipeline;
 	struct dc_identity parent, current;
 	struct dc_image *head, *tail;
-	u32 cursor, ntasks;
+	u32 cursor, ntasks, nr_private;
 	u64 limit, next, written, parent_bytes;
 	u64 start, last, frozen, thaw, published, native_us, ns[DC_NR_PHASES];
 	enum dc_phase phase;
@@ -510,6 +525,12 @@ int dc_begin(pid_t pid)
 	const char *layout = getenv("CRIU_DSA_INMEM"), *dir = getenv("CRIU_DSA_INMEM_DIR");
 
 	const char *service = getenv("CRIU_DSA_MEMORY_SERVICE");
+	const char *pipeline = getenv("CRIU_DSA_PIPELINE");
+
+	if (pipeline && strcmp(pipeline, "0") && strcmp(pipeline, "1")) {
+		pr_err("Expected CRIU_DSA_PIPELINE=0 or 1\n");
+		return -1;
+	}
 
 	if (service && strcmp(service, "0") &&
 	    (strcmp(service, "1") || !layout || (strcmp(layout, "packed") && strcmp(layout, "sparse")) ||
@@ -539,6 +560,7 @@ int dc_begin(pid_t pid)
 			   .owner = -1,
 			   .state = -1 };
 	dc.cpu = !strcmp(mode, "cpu");
+	dc.pipeline = pipeline && *pipeline == '1';
 	if (smaps_prefetch_configure(dc_copying) || dc_scan_configure(dc_copying))
 		return -1;
 	dc_scan_stats.fixed_edges = dc_scan_stats.workers && !dc.cpu;
@@ -597,7 +619,7 @@ int dc_new_image(int type, unsigned long id, struct dc_image **out)
 	im->type = type;
 	im->id = id;
 	im->offset = dc.next;
-	im->first = dc.ntasks;
+	im->first = im->pipe.published_end = dc.ntasks;
 	if (dc.tail)
 		dc.tail->next = im;
 	else
@@ -655,7 +677,9 @@ int dc_append_range(struct dc_image *im, u64 address, u64 source, u32 flags, u32
 		}
 		if (merge && tasks[dc.ntasks - 1].src_addr + tasks[dc.ntasks - 1].copy_len != source)
 			merge = false;
-		if (!merge) {
+		/* Keep merging pagemap ranges across publication boundaries,
+		 * but never extend a task that the parasite may be reading. */
+		if (!merge || dc.ntasks == im->pipe.published_end) {
 			if (((u64)dc.ntasks + 1) * sizeof(*tasks) > DC_TASK_BYTES) {
 				pr_err("DSA-Copy task area full\n");
 				return -1;
@@ -693,43 +717,72 @@ int dc_append(struct dc_image *im, u64 address, u64 source, u32 flags)
 	return dc_append_range(im, address, source, flags, PAGE_SIZE);
 }
 
-int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc)
+static void dc_header_counts(void)
 {
 	struct dc_header *hdr = dc.arena;
-	struct dc_result *r = &rpc->result;
-	enum dc_phase previous = ctl ? dc.phase : im->origin;
-	u64 begin, elapsed, inner;
-	int ret = -1;
 
-	*hdr = (struct dc_header){ .magic = 0x4453414dU,
-				   .version = 4,
-				   .desc_bytes = dc.ntasks * sizeof(struct dc_task),
-				   .desc_count = dc.ntasks,
-				   .data_off = DC_DATA_OFFSET,
-				   .data_bytes = dc.next - DC_DATA_OFFSET };
+	hdr->desc_count = dc.ntasks;
+	hdr->desc_bytes = dc.ntasks * sizeof(struct dc_task);
+	hdr->data_bytes = dc.next - DC_DATA_OFFSET;
+}
+
+static void prepare_capture(struct dc_image *im, struct dc_rpc *rpc, bool private, bool stream)
+{
+	struct dc_header *hdr = dc.arena;
+
+	*hdr = (struct dc_header){ .magic = 0x4453414dU, .version = 4, .data_off = DC_DATA_OFFSET };
+	if (!stream)
+		dc_header_counts();
 	*rpc = (struct dc_rpc){ .cfg = dc.cfg,
 				.cpu = dc.cpu,
 				.skip_timing = dc_scan_stats.fixed_edges,
 				.cursor = dc.cursor,
 				.first = im->first,
-				.prefault = !ctl || !dc.incremental,
-				.count = dc.ntasks - im->first,
+				.prefault = !private || !dc.incremental,
+				.streaming = stream,
+				.count = stream ? DC_TASK_BYTES / sizeof(struct dc_task) - im->first :
+						  dc.ntasks - im->first,
 				.offset = im->offset,
-				.length = im->length };
-	dc_switch(ctl ? DC_RPC : DC_FROZEN_OTHER);
-	begin = dc.last;
-	if (ctl) {
-		if (!compel_rpc_call(PARASITE_CMD_DSA_COPY, ctl) && !compel_util_send_fd(ctl, dc.fd))
-			ret = compel_rpc_sync(PARASITE_CMD_DSA_COPY, ctl);
-	} else {
-#if defined(__x86_64__) && !defined(__ILP32__)
-		/* shmem is already mapped by the CRIU host. */
-		ret = dc_execute(rpc, dc.arena);
-#endif
+				.length = stream ? dc.limit - im->offset : im->length };
+}
+
+static int start_rpc(struct dc_pipeline *p)
+{
+	if (dc_scan_stats.fixed_edges)
+		p->rpc_start = dc_now();
+	if (compel_rpc_call(PARASITE_CMD_DSA_COPY, p->ctl))
+		return -1;
+	if (compel_util_send_fd(p->ctl, dc.fd)) {
+		struct pollfd sk = { .fd = compel_rpc_sock(p->ctl), .events = POLLIN };
+
+		/* recv_fd is still expecting a packet, not a progress update.
+		 * A packet without SCM_RIGHTS fails that receive. Drain the
+		 * negative ack only if readable, then unwind through Compel FINI. */
+		if (send(sk.fd, "", 1, MSG_DONTWAIT | MSG_NOSIGNAL) == 1 && poll(&sk, 1, 1000) > 0 &&
+		    (sk.revents & POLLIN) && !compel_rpc_sync(PARASITE_CMD_DSA_COPY, p->ctl))
+			pr_err("Unexpected success after failed arena FD delivery\n");
+		return -1;
 	}
-	dc_switch(previous);
-	elapsed = dc.last - begin;
-	inner = r->build_ns + r->submit_ns + r->wait_ns;
+	return 0;
+}
+
+static int sync_rpc(struct dc_pipeline *p)
+{
+	int ret;
+
+	if (dc_scan_stats.fixed_edges)
+		p->sync_begin = dc_now();
+	ret = compel_rpc_sync(PARASITE_CMD_DSA_COPY, p->ctl);
+	if (dc_scan_stats.fixed_edges)
+		p->rpc_sync_end = dc_now();
+	return ret;
+}
+
+static int capture_result(struct dc_image *im, struct dc_rpc *rpc, bool private, u64 elapsed)
+{
+	struct dc_result *r = &rpc->result;
+	u64 inner = r->build_ns + r->submit_ns + r->wait_ns;
+
 	if (dc.cpu) {
 		if (rpc->cursor || inner || r->copies || r->batches || r->submissions || r->retries || r->fault_resubmits)
 			return -1;
@@ -740,9 +793,9 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 	if (rpc->skip_timing != dc_scan_stats.fixed_edges ||
 	    (dc_scan_stats.fixed_edges && (inner || r->prefault_ns || (r->submissions && !r->first_submit))))
 		return -1;
-	if (ctl && !dc_scan_stats.submit)
+	if (private && !dc_scan_stats.submit)
 		dc_scan_stats.submit = r->first_submit;
-	if (ret || r->status || r->completed != dc.ntasks - im->first || r->bytes != im->length ||
+	if (r->status || r->completed != dc.ntasks - im->first || r->bytes != im->length ||
 	    r->build_ns > elapsed || r->submit_ns > elapsed || r->wait_ns > elapsed ||
 	    inner > elapsed || r->prefault_ns > elapsed - inner) {
 		pr_err("DSA-Copy failed id=%lu status=%u completed=%u bytes=%llu expected=%u\n", im->id, r->status,
@@ -750,7 +803,10 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 		return -1;
 	}
 	/* Host shmem is charged to J, private page capture to F. */
-	dc.ns[ctl ? DC_RPC : DC_FROZEN_OTHER] -= inner + r->prefault_ns;
+	if (!dc_scan_stats.fixed_edges)
+		dc.ns[private ? DC_RPC : DC_FROZEN_OTHER] -= inner + r->prefault_ns;
+	if (private && dc_scan_stats.fixed_edges)
+		im->pipe.result = *r;
 	dc.result.prefault_ns += r->prefault_ns;
 	dc.ns[DC_BUILD] += r->build_ns;
 	dc.ns[DC_SUBMIT] += r->submit_ns;
@@ -764,6 +820,147 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 	dc.result.fault_resubmits += r->fault_resubmits;
 	dc.result.bytes += r->bytes;
 	return 0;
+}
+
+/* Host shmem and below-threshold private images retain one serial capture. */
+int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc)
+{
+	enum dc_phase previous = ctl ? dc.phase : im->origin;
+	u64 begin;
+	int ret = -1;
+
+	prepare_capture(im, rpc, !!ctl, false);
+	dc_switch(ctl ? DC_RPC : DC_FROZEN_OTHER);
+	begin = dc.last;
+	if (ctl) {
+		im->pipe.ctl = ctl;
+		if (!start_rpc(&im->pipe))
+			ret = sync_rpc(&im->pipe);
+	} else {
+#if defined(__x86_64__) && !defined(__ILP32__)
+		ret = dc_execute(rpc, dc.arena);
+#endif
+	}
+	dc_switch(previous);
+	if (ret)
+		return -1;
+	return capture_result(im, rpc, !!ctl, dc.last - begin);
+}
+
+void dc_private_begin(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc)
+{
+	struct dc_pipeline *p = &im->pipe;
+
+	p->ctl = ctl;
+	p->rpc = rpc;
+	p->enabled = dc.pipeline && dc_copying && dc_scan_stats.fixed_edges && !dc.cpu && !dc.cfg.batch;
+	dc.nr_private++;
+	dc_switch(DC_SCAN);
+	if (dc_scan_stats.fixed_edges) {
+		p->host_cpu = sched_getcpu();
+		p->scan_begin = dc_now();
+	}
+}
+
+static void publish_prefix(struct dc_image *im, u32 flags)
+{
+	struct dc_pipeline *p = &im->pipe;
+	struct dc_header *hdr = dc.arena;
+
+	__atomic_store_n(&hdr->progress, flags | dc.ntasks, __ATOMIC_RELEASE);
+	if (dc.ntasks > p->published_end)
+		p->publish_count++;
+	p->published_end = dc.ntasks;
+	p->published_bytes = im->length;
+}
+
+int dc_publish_block(struct dc_image *im)
+{
+	struct dc_pipeline *p = &im->pipe;
+
+	if (!p->enabled)
+		return 0;
+	if (p->active)
+		p->blocks_after_start++;
+	if (dc.ntasks - p->published_end < DC_WINDOW &&
+	    im->length - p->published_bytes < (u64)DC_WINDOW * dc.cfg.move_max)
+		return 0;
+
+	if (!p->active) {
+		prepare_capture(im, p->rpc, true, true);
+		p->first_tasks = dc.ntasks - im->first;
+		p->first_bytes = im->length;
+		p->first_publish = dc_now();
+	}
+	publish_prefix(im, 0);
+	if (!p->active) {
+		if (start_rpc(p))
+			return -1;
+		p->active = true;
+	}
+	return 0;
+}
+
+int dc_private_finish(struct dc_image *im, struct dc_scan *pool, int scan_error)
+{
+	struct dc_pipeline *p = &im->pipe;
+	int ret;
+
+	if (dc_scan_stats.fixed_edges) {
+		p->scan_end = dc_now();
+		if (!dc_scan_stats.ready)
+			dc_scan_stats.ready = p->scan_end;
+	}
+	if (p->active) {
+		p->last_bytes = im->length - p->published_bytes;
+		p->last_publish = dc_now();
+		publish_prefix(im, scan_error ? DC_PROGRESS_CANCEL : DC_PROGRESS_DONE);
+	}
+	if (dc_scan_close(pool)) {
+		if (p->active && !scan_error)
+			publish_prefix(im, DC_PROGRESS_CANCEL);
+		scan_error = 1;
+	}
+	if (dc_scan_stats.fixed_edges)
+		p->scan_close_end = dc_now();
+	dc_switch(DC_FROZEN_OTHER);
+	if (!p->active)
+		return scan_error ? -1 : dc_capture(im, p->ctl, p->rpc);
+
+	/* Always join the sole live RPC, including cancellation. No retry or
+	 * access to its argument area before the consumer has returned. */
+	ret = sync_rpc(p);
+	if (ret || scan_error)
+		return -1;
+	dc_header_counts();
+	return capture_result(im, p->rpc, true, p->rpc_sync_end - p->sync_begin);
+}
+
+static void report_pipeline(const struct dc_image *im)
+{
+	const struct dc_pipeline *p = &im->pipe;
+	const struct dc_result *r = &p->result;
+	const char *reason = !dc.pipeline ? "serial" : dc.cfg.batch ? "batch" :
+			     p->active ? "streaming" : im->length ? "below_threshold" : "empty";
+
+#define DC_U(x) (unsigned long long)(x)
+	pr_msg("DSA_PIPELINE dump_pid=%d generation=%llu epoch=%llu image=%lu "
+	       "requested=%d active=%d reason=%s trace=%d resident=%d host_cpu=%d parasite_cpu=%d "
+	       "scan_begin=%llu scan_end=%llu scan_close_end=%llu first_publish=%llu last_publish=%llu "
+	       "publish_count=%u first_tasks=%u first_bytes=%u last_bytes=%u blocks_after_start=%u "
+	       "rpc_start=%llu parasite_ready=%llu first_submit=%llu capture_done=%llu "
+	       "sync_begin=%llu rpc_sync_end=%llu wait_host_ns=%llu wait_count=%llu max_wait_ns=%llu "
+	       "task_count=%u bytes=%llu copy_wd=%llu submissions=%llu retries=%llu fault_resubmits=%llu\n",
+	       dc.host, DC_U(dc.key.generation), DC_U(dc.key.epoch), im->id,
+	       dc.pipeline, p->active, reason, dc_scan_stats.trace, dc.resident, p->host_cpu, r->parasite_cpu,
+	       DC_U(p->scan_begin), DC_U(p->scan_end), DC_U(p->scan_close_end),
+	       DC_U(p->first_publish), DC_U(p->last_publish), p->publish_count, p->first_tasks, p->first_bytes, p->last_bytes,
+	       p->blocks_after_start, DC_U(p->rpc_start), DC_U(r->parasite_ready), DC_U(r->first_submit),
+	       DC_U(r->capture_done), DC_U(p->sync_begin), DC_U(p->rpc_sync_end),
+	       DC_U(r->wait_host_ns), DC_U(r->wait_count), DC_U(r->max_wait_ns),
+	       r->completed, DC_U(r->bytes), DC_U(r->copies), DC_U(r->submissions), DC_U(r->retries),
+	       DC_U(r->fault_resubmits));
+#undef DC_U
 }
 
 /* Hold the original file descriptions across bclose. Reopening the files
@@ -1209,10 +1406,10 @@ static void report(void)
 		struct dc_scan_stats *s = &dc_scan_stats;
 
 		pr_msg("DSA_SCAN_EDGES frozen=%llu entry=%llu ready=%llu submit=%llu thaw=%llu "
-		       "range_pages=%llu regions=%llu pread_pages=%llu prefault=%d main_cpu=%d phase_timing=0\n",
+		       "range_pages=%llu regions=%llu pread_pages=%llu prefault=%d main_cpu=%d phase_timing=0 pipeline_images=%u\n",
 		       (unsigned long long)dc.frozen, (unsigned long long)s->entry, (unsigned long long)s->ready,
 		       (unsigned long long)s->submit, (unsigned long long)dc.thaw, s->total.range_pages,
-		       s->total.regions, s->total.pread_pages, !dc.incremental, sched_getcpu());
+		       s->total.regions, s->total.pread_pages, !dc.incremental, sched_getcpu(), dc.nr_private);
 	}
 	pr_msg("DSA_COPY_RESULT mode=%s batch=%u incremental=%d fallback=%d wqs=%u window=%u move_max=%u batch_max=%u "
 	       "tasks=%u copy_wd=%llu batch_wd=%llu submissions=%llu retries=%llu bytes=%llu parent_bytes=%llu "
@@ -1251,6 +1448,8 @@ int dc_finish(int ret)
 	while (dc.head) {
 		struct dc_image *im = dc.head;
 
+		if (!ret && dc_scan_stats.fixed_edges && im->type == CR_FD_PAGEMAP)
+			report_pipeline(im);
 		dc.head = im->next;
 		free(im->ranges);
 		free(im->vmas);

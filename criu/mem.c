@@ -492,6 +492,8 @@ static int scan_copy_vma(struct pstree_item *item, struct vma_area *vma, pmc_t *
 			if (dc_append(im, block[i].addr, block[i].addr, block[i].flags))
 				return -1;
 		dc_switch(DC_SCAN);
+		if (dc_publish_block(im))
+			return -1;
 	}
 	cnt_add(CNT_PAGES_SCANNED, scanned);
 	cnt_add(CNT_PAGES_SKIPPED_PARENT, holes);
@@ -723,7 +725,8 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
 		}
 	}
 	if (im)
-		dc_switch(DC_SCAN);
+		dc_private_begin(im, ctl, pargs_copy(args));
+	ret = 0;
 	list_for_each_entry(vma_area, &vma_area_list->h, list) {
 		if (vma_area_is(vma_area, VMA_AREA_GUARD))
 			continue;
@@ -731,21 +734,16 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
 		ret = generate_vma_iovs(item, vma_area, pp, &xfer, args, ctl, &pmc, has_parent, mdc->pre_dump,
 					parent_predump_mode, im, &pool);
 		if (ret < 0)
-			goto out_xfer;
+			break;
 	}
 
 	if (im) {
-		if (dc_scan_stats.fixed_edges && !dc_scan_stats.ready)
-			dc_scan_stats.ready = dc_scan_now();
-		ret = dc_scan_close(pool);
-		pool = NULL;
-		if (ret)
-			goto out;
-		dc_switch(DC_FROZEN_OTHER);
-		if (dc_capture(im, ctl, pargs_copy(args)))
+		if (dc_private_finish(im, pool, ret < 0))
 			goto out;
 		goto captured;
 	}
+	if (ret < 0)
+		goto out_xfer;
 	if (mdc->lazy)
 		memcpy(pargs_iovs(args), pp->iovs, sizeof(struct iovec) * pp->nr_iovs);
 
@@ -777,8 +775,6 @@ captured:
 		goto out_xfer;
 	exit_code = 0;
 out_xfer:
-	if (pool)
-		dc_scan_close(pool);
 	if (!mdc->pre_dump && !im)
 		xfer.close(&xfer);
 out_pp:
