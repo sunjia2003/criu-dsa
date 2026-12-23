@@ -385,8 +385,14 @@ static inline int dc_execute(struct dc_rpc *a, void *arena)
 			goto out;
 		}
 	}
-	if (a->skip_timing)
-		a->result.parasite_ready = dc_now();
+	if (a->skip_timing) {
+		u64 ready = dc_now();
+
+		if (!ready)
+			goto out;
+		/* Wake the host before dc_claim can wait for the first prefix. */
+		__atomic_store_n(&a->result.parasite_ready, ready, __ATOMIC_RELEASE);
+	}
 	ret = dc_run(a, arena, portals, w);
 	if (!ret && a->skip_timing && !a->streaming && a->result.submissions)
 		a->result.capture_done = dc_now();

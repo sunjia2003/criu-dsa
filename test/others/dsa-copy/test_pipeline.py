@@ -31,7 +31,53 @@ EMPTY = dict(SERIAL, requested=1, reason="empty", task_count=0, bytes=0, submiss
              copy_wd=0, first_submit=0, capture_done=0)
 
 
+def startup(p, early=1):
+    q = dict(p, private_begin=10, init_early=early, host_ready_seen=14 if early else 0,
+             first_wait_ns=0, call_end=11, fd_sent=14, rpc_start=11, parasite_ready=13, scan_begin=15)
+    q.update(dict.fromkeys(summary.INIT_EDGE + summary.WQ_EDGE, 12))
+    return q
+
+
 class TestPipeline(unittest.TestCase):
+    def test_init_before_scan(self):
+        p = startup(dict(STREAM, first_publish=16, first_submit=18))
+        p["first_wait_ns"] = 1
+        stats = summary.summarize([trace(p, submit=18)])
+        self.assertEqual(stats["init_early"], 1)
+        for patch in (dict(host_ready_seen=16), dict(host_ready_seen=0), dict(private_begin=12),
+                      dict(wq_map_end_3=14), dict(first_publish=14), dict(first_wait_ns=3),
+                      dict(init_early=0), dict(active=0)):
+            with self.assertRaises(ValueError):
+                trace(dict(p, **patch), submit=18)
+        del p["fd_received"]
+        with self.assertRaises(ValueError):
+            trace(p, submit=18)
+
+    def test_first_publication_at_done(self):
+        p = startup(dict(STREAM, first_tasks=1, first_publish=30, first_bytes=4096, last_bytes=4096,
+                         blocks_after_start=0, bytes=4096, copy_wd=1, submissions=1, first_submit=31,
+                         capture_done=37))
+        self.assertEqual(trace(p)["pipeline"], [p])
+        for patch in (dict(last_bytes=0), dict(first_publish=29), dict(blocks_after_start=1)):
+            with self.assertRaises(ValueError):
+                trace(dict(p, **patch))
+
+    def test_early_empty(self):
+        p = startup(dict(EMPTY, active=1, reason="streaming", last_publish=30, wait_count=1,
+                         wait_host_ns=17, max_wait_ns=17))
+        p["first_wait_ns"] = 17
+        self.assertEqual(trace(p, submit=0)["pipeline"], [p])
+        with self.assertRaises(ValueError):
+            trace(dict(p, first_publish=30), submit=0)
+
+    def test_instrumented_original(self):
+        p = startup(STREAM, 0)
+        p.update(scan_begin=11, rpc_start=14, call_end=15, fd_sent=17, parasite_ready=16,
+                 first_submit=19, **dict.fromkeys(summary.INIT_EDGE + summary.WQ_EDGE, 15))
+        self.assertEqual(summary.summarize([trace(p, submit=19)])["init_early"], 0)
+        with self.assertRaises(ValueError):
+            trace(dict(p, first_publish=17), submit=19)
+
     def test_legacy_and_serial(self):
         self.assertNotIn("pipeline", trace())
         self.assertEqual(trace(SERIAL)["pipeline"], [SERIAL])

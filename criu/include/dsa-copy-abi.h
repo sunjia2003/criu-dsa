@@ -19,6 +19,9 @@ struct dc_task {
 	u32 reserved0;
 };
 
+/* Failure before the parasite has mapped its submission resources. */
+#define DC_READY_FAILED (~0ULL)
+
 /* One release/acquire snapshot: global exclusive task end and terminal state. */
 #define DC_PROGRESS_DONE   (1U << 31)
 #define DC_PROGRESS_CANCEL (1U << 30)

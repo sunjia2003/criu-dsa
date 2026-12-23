@@ -20,6 +20,7 @@ static unsigned char src[SPAN + 4 * 4096] __attribute__((aligned(4096)));
 static struct dc_header *hdr;
 static u32 queued, opened, closed;
 static u64 ticks, last_capture;
+static int early;
 static struct dc_result *running;
 static enum { EMPTY_TAIL, FINAL_TAIL, CANCEL, TIMEOUT, CANCEL_WINDOW } scenario;
 
@@ -37,6 +38,9 @@ static u64 dc_now(void)
 	ticks++;
 	if (scenario == TIMEOUT)
 		return ticks * 6000000000ULL;
+	/* The first idle observation happens only after ready is visible. */
+	if (early && running && running->parasite_ready && !queued && hdr->progress == FIRST)
+		publish(FIRST + 1);
 	if (!running || last_capture == running->capture_done)
 		return ticks;
 	last_capture = running->capture_done;
@@ -108,7 +112,7 @@ static void *dc_map(unsigned long len, int prot, int flags, int fd)
 	return (void *)(uintptr_t)fd;
 }
 
-static void check(int mode, int prefault)
+static void check(int mode, int prefault, int init_early)
 {
 	struct dc_rpc a = { .cfg = { 3, MOVE, 32, 0, {} }, .first = FIRST, .cursor = 2, .offset = OFFSET,
 			    .count = 5, .length = SPAN + 12288, .prefault = prefault, .skip_timing = 1, .streaming = 1 };
@@ -118,13 +122,14 @@ static void check(int mode, int prefault)
 	int ret;
 
 	scenario = mode;
+	early = init_early;
 	running = r;
 	last_capture = 0;
 	ticks = queued = opened = closed = 0;
 	memset(dst, 0, a.length);
 	memset(tasks, 0, (FIRST + a.count) * sizeof(*tasks));
 	tasks[FIRST] = (struct dc_task){ (uintptr_t)src, SPAN, 0 };
-	publish(FIRST + 1);
+	publish(early ? FIRST : FIRST + 1);
 	ret = dc_execute(&a, hdr);
 	assert(opened == 3 && closed == 3);
 	if (mode == CANCEL || mode == TIMEOUT || mode == CANCEL_WINDOW) {
@@ -136,7 +141,8 @@ static void check(int mode, int prefault)
 	assert(r->window_begin < r->window_mapped && r->window_mapped < r->wq_open_end[0]);
 	assert(r->wq_map_end[2] < r->parasite_ready && r->parasite_ready < r->first_submit);
 	assert(!r->wq_open_end[3] && !r->wq_map_end[3] && r->first_submit < r->capture_done);
-	assert(r->wait_count == (mode == EMPTY_TAIL ? 2 : 1));
+	assert(r->wait_count == (mode == EMPTY_TAIL ? 2U : 1U) + early);
+	assert(r->first_wait_ns == (u64)early);
 	assert(r->wait_host_ns == r->wait_count && r->max_wait_ns == 1);
 	assert(r->fault_resubmits == 1 && r->copies == DC_WINDOW + 4 && r->submissions == r->copies);
 	assert(!r->build_ns && !r->submit_ns && !r->wait_ns && !r->prefault_ns);
@@ -178,8 +184,12 @@ int main(void)
 	for (i = 0; i < sizeof(src); i++)
 		src[i] = 1 + i % 251;
 	for (i = EMPTY_TAIL; i <= CANCEL_WINDOW; i++) {
-		check(i, 0);
-		check(i, 1);
+		check(i, 0, 0);
+		check(i, 1, 0);
+		if (i != TIMEOUT) {
+			check(i, 0, 1);
+			check(i, 1, 1);
+		}
 	}
 
 	running = NULL;

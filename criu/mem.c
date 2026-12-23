@@ -724,8 +724,8 @@ static int __parasite_dump_pages_seized(struct pstree_item *item, struct parasit
 			dc_front_end();
 		}
 	}
-	if (im)
-		dc_private_begin(im, ctl, pargs_copy(args));
+	if (im && dc_private_begin(im, ctl, pargs_copy(args)))
+		goto out;
 	ret = 0;
 	list_for_each_entry(vma_area, &vma_area_list->h, list) {
 		if (vma_area_is(vma_area, VMA_AREA_GUARD))

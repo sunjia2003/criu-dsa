@@ -48,7 +48,7 @@ static int dsa_copy(struct parasite_dump_pages_args *args)
 		a->result.parasite_enter = dc_now();
 	fd = recv_fd(parasite_get_rpc_sock());
 	if (fd < 0)
-		return -1;
+		goto out;
 	if (a->skip_timing)
 		a->result.fd_received = dc_now();
 	map = dc_map(DC_ARENA_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd);
@@ -63,6 +63,9 @@ static int dsa_copy(struct parasite_dump_pages_args *args)
 	}
 	if (sys_close(fd))
 		ret = -1;
+out:
+	if (ret && a->skip_timing && !__atomic_load_n(&a->result.parasite_ready, __ATOMIC_RELAXED))
+		__atomic_store_n(&a->result.parasite_ready, DC_READY_FAILED, __ATOMIC_RELEASE);
 	return ret;
 }
 #endif

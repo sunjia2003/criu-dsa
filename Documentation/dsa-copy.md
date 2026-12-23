@@ -138,6 +138,10 @@ R2 在目标进程树冻结后启动预扫，在注入前停止。预扫只公�
 
 主线程按地址顺序接收已验证的扫描块。每当未发布实页达到 128 个任务或 `128 × move_max` 字节（上限为 16 MiB），就发布完整块。每个地址空间只发一次 RPC 和一个缓冲区 FD。发布后的任务保持不变，跨边界的连续页仍可合并为一条 pagemap 记录。全量按领取的任务分批预触，增量跳过私有页预触。扫描结束时发布余量及 DONE，回收线程，等待 RPC 返回并核对完成量。出错时取消并收口，禁止重跑同一次捕获。未达到门槛的地址空间仍走串行。
 
+模式 2（`CRIU_DSA_PIPELINE=2`）在同一私有地址空间的正式扫描前发送一次 RPC 和共享缓冲区 FD。Parasite 映射 arena、窗口和工作队列后通知 Host。Host 观察到就绪才开始扫描，按原门槛发布任务。未达门槛的尾批随 DONE 发布，零实页只发 DONE。启用条件、全量预触和落盘顺序同模式 1。
+
+比较两种流水线时使用 `rpc_sync_end - private_begin`。初始化从 `rpc_start` 到 `parasite_ready`，按派发、FD 接收、arena、窗口、各个 WQ 的打开与映射分段。Host 的 `call_end` 与 `fd_sent` 单独报告，可能与对端操作重叠。`first_wait_ns` 是 `wait_host_ns` 中首次等任务或 DONE 的部分。
+
 固定计时模式下，`-v2` 为每个私有地址空间输出一行 `DSA_PIPELINE`。`requested` 表示请求值，`active` 表示是否启动，`reason` 记录实际分支。首提早于扫描结束且 `blocks_after_start > 0` 才有后续扫描块可重叠。首提记录首次尝试，`capture_done` 记录最后一批搬运完成。Host 的同步等待为 `rpc_sync_end - sync_begin`，Parasite 等待主线程发布的空闲时间为 `wait_host_ns`。两条时间线可能重叠。冻结时长仍按 `thaw - frozen` 计算。
 
 ## 增量检查点如何引用父代

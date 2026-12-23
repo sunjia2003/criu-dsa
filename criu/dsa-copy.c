@@ -51,11 +51,11 @@ struct dc_vma {
 struct dc_pipeline {
 	struct parasite_ctl *ctl;
 	struct dc_rpc *rpc;
-	bool enabled, active;
+	bool enabled, active, init_early;
 	int host_cpu;
 	u32 published_end, published_bytes, publish_count, first_tasks, first_bytes, last_bytes, blocks_after_start;
 	u64 private_begin, scan_begin, scan_end, scan_close_end;
-	u64 call_end, fd_sent;
+	u64 call_end, fd_sent, host_ready_seen;
 	u64 first_publish, last_publish, rpc_start, sync_begin, rpc_sync_end;
 	struct dc_result result;
 };
@@ -83,7 +83,8 @@ static struct {
 	struct rusage front_begin;
 	struct dc_key key;
 	struct dc_meta *meta;
-	bool resident, pipeline;
+	bool resident;
+	unsigned int pipeline;
 	struct dc_identity parent, current;
 	struct dc_image *head, *tail;
 	u32 cursor, ntasks, nr_private;
@@ -528,8 +529,8 @@ int dc_begin(pid_t pid)
 	const char *service = getenv("CRIU_DSA_MEMORY_SERVICE");
 	const char *pipeline = getenv("CRIU_DSA_PIPELINE");
 
-	if (pipeline && strcmp(pipeline, "0") && strcmp(pipeline, "1")) {
-		pr_err("Expected CRIU_DSA_PIPELINE=0 or 1\n");
+	if (pipeline && strcmp(pipeline, "0") && strcmp(pipeline, "1") && strcmp(pipeline, "2")) {
+		pr_err("Expected CRIU_DSA_PIPELINE=0, 1 or 2\n");
 		return -1;
 	}
 
@@ -561,7 +562,7 @@ int dc_begin(pid_t pid)
 			   .owner = -1,
 			   .state = -1 };
 	dc.cpu = !strcmp(mode, "cpu");
-	dc.pipeline = pipeline && *pipeline == '1';
+	dc.pipeline = pipeline ? *pipeline - '0' : 0;
 	if (smaps_prefetch_configure(dc_copying) || dc_scan_configure(dc_copying))
 		return -1;
 	dc_scan_stats.fixed_edges = dc_scan_stats.workers && !dc.cpu;
@@ -852,7 +853,45 @@ int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc
 	return capture_result(im, rpc, !!ctl, dc.last - begin);
 }
 
-void dc_private_begin(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc)
+/* The RPC argument page is shared. Only parasite_ready is readable before
+ * the ACK. On a failed start, cancel and drain one ACK if the peer is alive. */
+static int wait_for_ready(struct dc_pipeline *p)
+{
+#if defined(__x86_64__) && !defined(__ILP32__)
+	struct pollfd sk = { .fd = compel_rpc_sock(p->ctl), .events = POLLIN };
+	struct dc_header *hdr = dc.arena;
+	char ack;
+	u64 start = p->fd_sent;
+	u32 spins = 0;
+
+	for (;;) {
+		u64 ready = __atomic_load_n(&p->rpc->result.parasite_ready, __ATOMIC_ACQUIRE);
+
+		if (ready == DC_READY_FAILED)
+			break;
+		if (ready) {
+			p->host_ready_seen = dc_now();
+			if (p->host_ready_seen >= ready)
+				return 0;
+			break;
+		}
+		/* No socket polling on the successful path. A lost peer is
+		 * bounded by the same deadline as the consumer's first claim. */
+		if (dc_expired(&start, &spins))
+			break;
+	}
+
+	__atomic_store_n(&hdr->progress, DC_PROGRESS_CANCEL | p->published_end, __ATOMIC_RELEASE);
+	/* A disconnected SOCK_SEQPACKET peer can also report POLLIN. */
+	if (poll(&sk, 1, 1000) > 0 && (sk.revents & POLLIN) &&
+	    recv(sk.fd, &ack, 1, MSG_PEEK | MSG_DONTWAIT) > 0)
+		sync_rpc(p);
+#endif
+	pr_err("DSA-Copy parasite failed to become ready\n");
+	return -1;
+}
+
+int dc_private_begin(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc)
 {
 	struct dc_pipeline *p = &im->pipe;
 
@@ -861,12 +900,25 @@ void dc_private_begin(struct dc_image *im, struct parasite_ctl *ctl, struct dc_r
 	p->ctl = ctl;
 	p->rpc = rpc;
 	p->enabled = dc.pipeline && dc_copying && dc_scan_stats.fixed_edges && !dc.cpu && !dc.cfg.batch;
+	p->init_early = dc.pipeline == 2 && p->enabled;
 	dc.nr_private++;
 	dc_switch(DC_SCAN);
+	if (p->init_early) {
+		struct dc_header *hdr = dc.arena;
+
+		prepare_capture(im, rpc, true, true);
+		__atomic_store_n(&hdr->progress, im->first, __ATOMIC_RELEASE);
+		if (start_rpc(p))
+			return -1;
+		p->active = true;
+		if (wait_for_ready(p))
+			return -1;
+	}
 	if (dc_scan_stats.fixed_edges) {
 		p->host_cpu = sched_getcpu();
 		p->scan_begin = dc_now();
 	}
+	return 0;
 }
 
 static void publish_prefix(struct dc_image *im, u32 flags)
@@ -887,14 +939,15 @@ int dc_publish_block(struct dc_image *im)
 
 	if (!p->enabled)
 		return 0;
-	if (p->active)
+	if (p->publish_count)
 		p->blocks_after_start++;
 	if (dc.ntasks - p->published_end < DC_WINDOW &&
 	    im->length - p->published_bytes < (u64)DC_WINDOW * dc.cfg.move_max)
 		return 0;
 
-	if (!p->active) {
+	if (!p->active)
 		prepare_capture(im, p->rpc, true, true);
+	if (!p->publish_count) {
 		p->first_tasks = dc.ntasks - im->first;
 		p->first_bytes = im->length;
 		p->first_publish = dc_now();
@@ -921,6 +974,12 @@ int dc_private_finish(struct dc_image *im, struct dc_scan *pool, int scan_error)
 	if (p->active) {
 		p->last_bytes = im->length - p->published_bytes;
 		p->last_publish = dc_now();
+		/* An early RPC may see its only nonempty prefix with DONE. */
+		if (!scan_error && !p->publish_count && im->length) {
+			p->first_publish = p->last_publish;
+			p->first_tasks = dc.ntasks - im->first;
+			p->first_bytes = im->length;
+		}
 		publish_prefix(im, scan_error ? DC_PROGRESS_CANCEL : DC_PROGRESS_DONE);
 	}
 	if (dc_scan_close(pool)) {
@@ -953,7 +1012,7 @@ static void report_pipeline(const struct dc_image *im)
 #define DC_U(x) (unsigned long long)(x)
 	pr_msg("DSA_PIPELINE dump_pid=%d generation=%llu epoch=%llu image=%lu "
 	       "requested=%d active=%d reason=%s trace=%d resident=%d host_cpu=%d parasite_cpu=%d "
-	       "private_begin=%llu call_end=%llu fd_sent=%llu first_wait_ns=%llu "
+	       "init_early=%d host_ready_seen=%llu private_begin=%llu call_end=%llu fd_sent=%llu first_wait_ns=%llu "
 	       "parasite_enter=%llu fd_received=%llu arena_mapped=%llu window_begin=%llu window_mapped=%llu "
 	       "wq_open_end_0=%llu wq_map_end_0=%llu wq_open_end_1=%llu wq_map_end_1=%llu "
 	       "wq_open_end_2=%llu wq_map_end_2=%llu wq_open_end_3=%llu wq_map_end_3=%llu "
@@ -963,8 +1022,8 @@ static void report_pipeline(const struct dc_image *im)
 	       "sync_begin=%llu rpc_sync_end=%llu wait_host_ns=%llu wait_count=%llu max_wait_ns=%llu "
 	       "task_count=%u bytes=%llu copy_wd=%llu submissions=%llu retries=%llu fault_resubmits=%llu\n",
 	       dc.host, DC_U(dc.key.generation), DC_U(dc.key.epoch), im->id,
-	       dc.pipeline, p->active, reason, dc_scan_stats.trace, dc.resident, p->host_cpu, r->parasite_cpu,
-	       DC_U(p->private_begin), DC_U(p->call_end), DC_U(p->fd_sent), DC_U(r->first_wait_ns),
+	       !!dc.pipeline, p->active, reason, dc_scan_stats.trace, dc.resident, p->host_cpu, r->parasite_cpu,
+	       p->init_early, DC_U(p->host_ready_seen), DC_U(p->private_begin), DC_U(p->call_end), DC_U(p->fd_sent), DC_U(r->first_wait_ns),
 	       DC_U(r->parasite_enter), DC_U(r->fd_received), DC_U(r->arena_mapped),
 	       DC_U(r->window_begin), DC_U(r->window_mapped),
 	       DC_U(r->wq_open_end[0]), DC_U(r->wq_map_end[0]), DC_U(r->wq_open_end[1]), DC_U(r->wq_map_end[1]),

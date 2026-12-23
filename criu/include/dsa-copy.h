@@ -40,7 +40,7 @@ int dc_finish(int ret);
 int dc_new_image(int type, unsigned long id, struct dc_image **out);
 int dc_append_range(struct dc_image *im, u64 address, u64 source, u32 flags, u32 length);
 int dc_append(struct dc_image *im, u64 address, u64 source, u32 flags);
-void dc_private_begin(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc);
+int dc_private_begin(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc);
 int dc_publish_block(struct dc_image *im);
 int dc_private_finish(struct dc_image *im, struct dc_scan *pool, int scan_error);
 int dc_capture(struct dc_image *im, struct parasite_ctl *ctl, struct dc_rpc *rpc);

@@ -38,7 +38,13 @@ int compel_rpc_call(unsigned int cmd, struct parasite_ctl *ctl)
 
 int compel_util_send_fd(struct parasite_ctl *ctl, int fd)
 {
+	struct dc_image *im = (void *)ctl;
+
 	assert(calls == 1 && !sends++);
+	if (im->pipe.init_early && failed_socket < 0) {
+		assert(prefix == 0 && im->pipe.rpc->streaming);
+		__atomic_store_n(&im->pipe.rpc->result.parasite_ready, dc_now(), __ATOMIC_RELEASE);
+	}
 	return failed_socket < 0 ? 0 : -1;
 }
 
@@ -148,7 +154,7 @@ static int check_stack(struct pstree_item *item, VmaEntry *e)
 	return !!errors;
 }
 
-static void check_blocks(struct pstree_item *item, VmaEntry *e, bool parent, bool stream)
+static void check_blocks(struct pstree_item *item, VmaEntry *e, bool parent, unsigned int stream)
 {
 	struct dc_scan *pool = NULL;
 	struct vma_area vma = { .e = e };
@@ -168,13 +174,13 @@ static void check_blocks(struct pstree_item *item, VmaEntry *e, bool parent, boo
 	dc.cfg.move_max = DC_MOVE_MAX;
 	dc_copying = dc_scan_stats.fixed_edges = true;
 	calls = sends = syncs = 0;
-	dc_private_begin(&im, (void *)&im, &rpc);
+	assert(!dc_private_begin(&im, (void *)&im, &rpc));
 	tasks = dc.arena + DC_TASK_OFFSET;
 	pmc_init(&old, 0, NULL, SCAN_PAGES * PAGE_SIZE);
 	assert(!dc_scan_vma(&pool, item, &vma, NULL, parent, &im));
 	assert(pool->count == 2 && pool->worker[0].counts.blocks == 2 && pool->worker[1].counts.blocks == 2);
 	assert(!dc_private_finish(&im, pool, 0));
-	assert(calls == 1 && sends == 1 && syncs == 1 && im.pipe.active == stream);
+	assert(calls == 1 && sends == 1 && syncs == 1 && im.pipe.active == !!stream);
 	if (stream)
 		assert(im.pipe.blocks_after_start == 3 && im.pipe.publish_count > 1);
 	for (i = 0; i < PAGES; i++) {
@@ -227,7 +233,7 @@ static void check_blocks(struct pstree_item *item, VmaEntry *e, bool parent, boo
 
 /* Different task and byte thresholds, a nonzero global task offset, DONE
  * with/without new tasks, and failure after starting the one live RPC. */
-static void check_terminal(void)
+static void check_terminal(unsigned int mode)
 {
 	enum { EMPTY, SMALL, COUNT, TAIL, CANCEL, FD_ERROR } test;
 	const u32 span = DC_MOVE_MAX * DC_WINDOW;
@@ -240,24 +246,36 @@ static void check_terminal(void)
 		int sk[2], ret;
 
 		dc = (typeof(dc)){ .arena = calloc(1, DC_DATA_OFFSET), .limit = UINT32_MAX,
-				   .pipeline = true, .ntasks = im.first, .next = im.offset,
+				   .pipeline = mode, .ntasks = im.first, .next = im.offset,
 				   .cfg = { .nr_wq = 4, .move_max = DC_MOVE_MAX } };
 		h = dc.arena;
 		assert(h);
 		im.pipe.published_end = im.first;
 		calls = sends = syncs = 0;
-		dc_private_begin(&im, (void *)&im, &rpc);
+		if (test == FD_ERROR) {
+			assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sk));
+			failed_socket = sk[0];
+			close(sk[1]);
+		}
+		ret = dc_private_begin(&im, (void *)&im, &rpc);
+		if (test == FD_ERROR && mode == 2) {
+			assert(ret && calls == 1 && sends == 1 && !syncs);
+			close(sk[0]);
+			failed_socket = -1;
+			free(dc.arena);
+			continue;
+		}
+		assert(!ret);
+		if (mode == 2) {
+			assert(h->progress == im.first && im.pipe.active && !im.pipe.publish_count);
+			assert(im.pipe.host_ready_seen && im.pipe.scan_begin >= im.pipe.host_ready_seen);
+		}
 		assert(!dc_append(&im, 0, 0, PE_PARENT));
 		if (test == COUNT) {
 			for (i = 0; i < DC_WINDOW; i++)
 				assert(!dc_append(&im, BASE + 2 * i * PAGE_SIZE, BASE + 2 * i * PAGE_SIZE, PE_PRESENT));
 		} else if (test != EMPTY) {
 			assert(!dc_append_range(&im, BASE, BASE, PE_PRESENT, test == SMALL ? PAGE_SIZE : span));
-		}
-		if (test == FD_ERROR) {
-			assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, sk));
-			failed_socket = sk[0];
-			close(sk[1]);
 		}
 		ret = dc_publish_block(&im);
 		assert(!!ret == (test == FD_ERROR));
@@ -276,8 +294,16 @@ static void check_terminal(void)
 			assert(h->progress & DC_PROGRESS_CANCEL);
 		} else {
 			assert(h->desc_count == dc.ntasks && h->data_bytes == PAGE_SIZE + im.length);
-			assert(im.pipe.publish_count == (test == COUNT ? 1 : test == TAIL ? 2 : 0));
-			assert(im.pipe.last_bytes == (test == TAIL ? PAGE_SIZE : 0));
+			if (test == SMALL && mode == 2) {
+				assert(im.pipe.publish_count == 1 && !im.pipe.blocks_after_start);
+				assert(im.pipe.first_publish == im.pipe.last_publish && im.pipe.first_tasks == 1);
+				assert(im.pipe.first_bytes == PAGE_SIZE && im.pipe.last_bytes == PAGE_SIZE);
+			} else {
+				assert(im.pipe.publish_count == (test == COUNT ? 1 : test == TAIL ? 2 : 0));
+				assert(im.pipe.last_bytes == (test == TAIL ? PAGE_SIZE : 0));
+				if (test == EMPTY)
+					assert(!im.pipe.first_publish && !im.pipe.first_bytes);
+			}
 		}
 		free(im.ranges);
 		free(dc.arena);
@@ -323,7 +349,12 @@ int main(void)
 	use_pread = true;
 	check_blocks(item, &e, true, false);
 	check_blocks(item, &e, true, true);
-	check_terminal();
+	check_blocks(item, &e, true, 2);
+	use_pread = false;
+	check_blocks(item, &e, true, 2);
+	check_blocks(item, &e, false, 2);
+	check_terminal(1);
+	check_terminal(2);
 	free(item);
 	return errors;
 }

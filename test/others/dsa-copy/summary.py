@@ -78,6 +78,63 @@ PIPE_FIELDS = """dump_pid generation epoch image requested active reason trace r
 PIPE_KEY = ("dump_pid", "generation", "epoch")
 
 
+INIT_EDGE = ("parasite_enter", "fd_received", "arena_mapped", "window_begin", "window_mapped")
+WQ_EDGE = tuple(f"wq_{op}_end_{i}" for i in range(4) for op in ("open", "map"))
+INIT_FIELDS = INIT_EDGE + WQ_EDGE + ("private_begin", "call_end", "fd_sent", "first_wait_ns")
+
+
+def check_initialization(p, previous, wqs):
+    early = p.get("init_early", 0)
+    if not any(k in p for k in INIT_FIELDS + ("init_early", "host_ready_seen")):
+        return  # Before the startup probes.
+    if (any(k not in p for k in INIT_FIELDS) or early not in (0, 1) or
+            ("init_early" in p) != ("host_ready_seen" in p)):
+        raise ValueError("incomplete initialization trace")
+    private, begin = p["private_begin"], p["scan_begin"]
+    start, ready, seen = p["rpc_start"], p["parasite_ready"], p.get("host_ready_seen", 0)
+    used = min(wqs, 4) * 2
+    timeline = [start, *(p[k] for k in INIT_EDGE + WQ_EDGE[:used]), ready]
+    if (not previous <= private <= begin or timeline != sorted(timeline) or
+            any(p[k] for k in WQ_EDGE[used:]) or
+            not start <= p["call_end"] <= p["fd_sent"] <= p["sync_begin"] or
+            p["first_wait_ns"] > p["max_wait_ns"]):
+        raise ValueError("invalid RPC startup edges")
+    if early:
+        if not (p["active"] and private <= start <= ready <= seen <= begin and p["fd_sent"] <= seen):
+            raise ValueError("scan began before initialization")
+    elif seen or p["first_wait_ns"]:
+        raise ValueError("unexpected host ready observation or wait for the first prefix")
+
+
+def check_stream(p, row):
+    early = p.get("init_early", 0)
+    first, last = p["first_publish"], p["last_publish"]
+    begin, end = p["scan_begin"], p["scan_end"]
+    if not (p["requested"] and not row["batch"] and p["reason"] == "streaming" and
+            end <= last <= p["scan_close_end"] and
+            p["max_wait_ns"] <= p["wait_host_ns"] <= p["rpc_sync_end"] - p["parasite_ready"] and
+            (p["wait_count"] or not p["wait_host_ns"])):
+        raise ValueError("invalid streaming publication")
+    if not p["bytes"]:
+        if not early or any(p[k] for k in ("publish_count", "first_publish", "first_bytes", "last_bytes",
+                                           "first_tasks", "blocks_after_start")):
+            raise ValueError("unexpected publication on empty image")
+        return
+    if not (0 < p["publish_count"] <= p["task_count"] and 0 < p["first_tasks"] <= p["task_count"] and
+            p["first_tasks"] * 4096 <= p["first_bytes"] <= p["bytes"] and
+            p["first_bytes"] % 4096 == p["last_bytes"] % 4096 == 0 and
+            (p["publish_count"] == 1) == (p["first_bytes"] == p["bytes"]) and
+            p["publish_count"] <= 1 + p["blocks_after_start"] and begin <= first <= p["first_submit"]):
+        raise ValueError("invalid first capture prefix")
+    if p["first_tasks"] < row["window"] and p["first_bytes"] < row["window"] * row["move_max"]:
+        if not (early and first == last and p["publish_count"] == 1 and p["first_tasks"] == p["task_count"]
+                and p["first_bytes"] == p["last_bytes"] == p["bytes"] and not p["blocks_after_start"]):
+            raise ValueError("invalid below-threshold DONE")
+    elif (first > end or p["first_bytes"] + p["last_bytes"] > p["bytes"] or
+          (not early and not first <= p["rpc_start"] <= end)):
+        raise ValueError("invalid threshold publication")
+
+
 def check_pipeline(row):
     images = row["pipeline"]
     if len(images) != row.get("pipeline_images", len(images)) or not images:
@@ -89,6 +146,9 @@ def check_pipeline(row):
             raise ValueError("invalid pipeline fields")
         if p["image"] in seen or any(p[k] != images[0][k] for k in PIPE_KEY + ("requested", "resident")):
             raise ValueError("inconsistent private capture identity")
+        check_initialization(p, previous, row["wqs"])
+        if p.get("init_early", 0) != images[0].get("init_early", 0):
+            raise ValueError("mixed startup modes")
         seen.add(p["image"])
         if p["trace"] != 1 or p["resident"] > 1 or p["requested"] > 1 or p["active"] > 1:
             raise ValueError("invalid pipeline mode")
@@ -110,18 +170,7 @@ def check_pipeline(row):
                                 "submissions", "fault_resubmits", "retries")):
             raise ValueError("activity on an empty image")
         if p["active"]:
-            if not (p["requested"] and not row["batch"] and p["reason"] == "streaming" and
-                    begin <= p["first_publish"] <= start <= end <= p["last_publish"] <= close and
-                    0 < p["publish_count"] <= p["task_count"] and
-                    0 < p["first_tasks"] <= p["task_count"] and
-                    (p["first_tasks"] >= row["window"] or p["first_bytes"] >= row["window"] * row["move_max"]) and
-                    p["first_tasks"] * 4096 <= p["first_bytes"] <= p["bytes"] - p["last_bytes"] and
-                    p["first_bytes"] % 4096 == p["last_bytes"] % 4096 == 0 and
-                    (p["publish_count"] == 1) == (p["first_bytes"] == p["bytes"]) and
-                    p["publish_count"] <= 1 + p["blocks_after_start"] and
-                    p["max_wait_ns"] <= p["wait_host_ns"] <= finish - ready and
-                    (p["wait_count"] or not p["wait_host_ns"])):
-                raise ValueError("invalid streaming publication")
+            check_stream(p, row)
         else:
             expected = ("serial" if not p["requested"] else "batch" if row["batch"] else
                         "below_threshold" if p["bytes"] else "empty")
@@ -349,6 +398,7 @@ def summarize(group):
         if "pipeline" in first:
             images = [p for r in group for p in r["pipeline"]]
             result.update(pipeline_requested=images[0]["requested"], private_images=len(images),
+                          init_early=images[0].get("init_early", 0),
                           pipeline_active=sum(p["active"] for p in images),
                           early_submit=sum(0 < p["first_submit"] < p["scan_end"] for p in images),
                           early_with_more_blocks=sum(p["active"] and p["blocks_after_start"] > 0 and
@@ -417,7 +467,8 @@ def main():
             keys = ("mode", "incremental", "fallback", "batch", "window", "move_max", "batch_max", "wqs",
                     "smaps_prefetch") + SCAN_GROUP
             requested = r["pipeline"][0]["requested"] if "pipeline" in r else None
-            groups[tuple(r.get(k) for k in keys), requested, "prefault_ns" in r,
+            init_early = r["pipeline"][0].get("init_early", 0) if "pipeline" in r else 0
+            groups[tuple(r.get(k) for k in keys), requested, init_early, "prefault_ns" in r,
                    "phase_timing" in r, "early_begin" in r, "l2_candidate_pages" in r].append(r)
     print(json.dumps([summarize(group) for group in groups.values()], indent=2))
 
