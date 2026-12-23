@@ -1,0 +1,66 @@
+"""Log contract for private capture, including overlap and shmem-only submissions."""
+import unittest
+
+import summary
+
+
+def trace(*images, submit=31, count=None):
+    lines = ["DSA_PIPELINE " + " ".join(f"{k}={v}" for k, v in p.items()) for p in images]
+    extra = f" pipeline_images={count if count is not None else len(images)}" if images or count else ""
+    lines += [
+        f"DSA_SCAN_EDGES frozen=1 entry=10 ready=30 submit={submit} thaw=100 range_pages=0 "
+        f"regions=0 pread_pages=0 main_cpu=1 prefault=1 phase_timing=0{extra}",
+        "DSA_COPY_RESULT mode=copy incremental=0 fallback=0 batch=0 batch_max=32 wqs=4 window=128 move_max=131072 "
+        "cpu_ns=0 prefault_ns=0 host_scan=1 scan_workers=2 scan_started=0 scan_pools=0 "
+        "scan_active=0 scan_blocks=0 scan_pages=0 scan_serial_pages=4096 scan_present=0 "
+        "scan_parent=0 scan_runs=0 bytes=16777216 tasks=1 parent_bytes=0 copy_wd=128 "
+        "batch_wd=0 submissions=128 retries=0 fault_resubmits=0",
+    ]
+    return list(summary.rows(lines))[0]
+
+
+SERIAL = dict.fromkeys(summary.PIPE_FIELDS, 0)
+SERIAL.update(reason="serial", dump_pid=12, generation=1, epoch=900, image=4, trace=1, resident=1,
+              scan_begin=11, scan_end=30, scan_close_end=30, rpc_start=30, parasite_ready=31,
+              first_submit=31, capture_done=39, sync_begin=31, rpc_sync_end=40, task_count=1,
+              copy_wd=128, submissions=128, bytes=16777216)
+STREAM = dict(SERIAL, requested=1, active=1, reason="streaming", first_publish=13, last_publish=30,
+              publish_count=1, first_bytes=16777216, first_tasks=1, rpc_start=14, parasite_ready=15,
+              first_submit=16, capture_done=28, blocks_after_start=2, wait_count=1, wait_host_ns=2, max_wait_ns=2)
+EMPTY = dict(SERIAL, requested=1, reason="empty", task_count=0, bytes=0, submissions=0,
+             copy_wd=0, first_submit=0, capture_done=0)
+
+
+class TestPipeline(unittest.TestCase):
+    def test_legacy_and_serial(self):
+        self.assertNotIn("pipeline", trace())
+        self.assertEqual(trace(SERIAL)["pipeline"], [SERIAL])
+        for args in ((), (SERIAL,)):
+            with self.assertRaises(ValueError):
+                trace(*args, submit=16)
+
+    def test_early_and_last_block(self):
+        for blocks in (0, 2):
+            p = dict(STREAM, blocks_after_start=blocks)
+            stats = summary.summarize([trace(p, submit=16)])
+            self.assertEqual(stats["early_submit"], 1)
+            self.assertEqual(stats["early_with_more_blocks"], int(blocks > 0))
+
+    def test_empty_and_shmem(self):
+        self.assertEqual(trace(EMPTY, submit=0)["pipeline"], [EMPTY])
+        p = dict(EMPTY, image=5, scan_begin=41, scan_end=45, scan_close_end=46, rpc_start=47,
+                 parasite_ready=48, sync_begin=48, rpc_sync_end=49)
+        self.assertEqual(trace(STREAM, p, submit=16)["pipeline"], [STREAM, p])
+
+    def test_reject(self):
+        for patch in (dict(first_bytes=4096), dict(last_bytes=4096), dict(wait_host_ns=100),
+                      dict(capture_done=15), dict(rpc_sync_end=101), dict(active=0), dict(requested=0)):
+            with self.assertRaises(ValueError):
+                trace(dict(STREAM, **patch), submit=16)
+        for images in ((STREAM,), (STREAM, STREAM), (STREAM, dict(EMPTY, image=5, epoch=55))):
+            with self.assertRaises(ValueError):
+                trace(*images, submit=16, count=2)
+
+
+if __name__ == "__main__":
+    unittest.main()

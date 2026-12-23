@@ -132,6 +132,14 @@ unset CRIU_DSA_SMAPS_PREFETCH_CPU CRIU_DSA_HOST_SCAN_WORKER_CPUS CRIU_DSA_HOST_S
 
 R2 在目标进程树冻结后启动预扫，在注入前停止。预扫只公布完整扫描块。最终映射信息、父镜像和线程状态满足复用条件的块由分类器直接消费，未覆盖或未通过验证的块重新扫描。
 
+## 私有页扫描与 DSA 搬运重叠
+
+`CRIU_DSA_PIPELINE=0`（默认）在扫描完成后捕获。`CRIU_DSA_PIPELINE=1` 在 DSA 单条提交和 Host 并行扫描同时启用时，允许私有页提前搬运。原生管道、CPU Copy、Batch 和 Host 端共享内存保持原路径。
+
+主线程按地址顺序接收已验证的扫描块。每当未发布实页达到 128 个任务或 `128 × move_max` 字节（上限为 16 MiB），就发布完整块。每个地址空间只发一次 RPC 和一个缓冲区 FD。发布后的任务保持不变，跨边界的连续页仍可合并为一条 pagemap 记录。全量按领取的任务分批预触，增量跳过私有页预触。扫描结束时发布余量及 DONE，回收线程，等待 RPC 返回并核对完成量。出错时取消并收口，禁止重跑同一次捕获。未达到门槛的地址空间仍走串行。
+
+固定计时模式下，`-v2` 为每个私有地址空间输出一行 `DSA_PIPELINE`。`requested` 表示请求值，`active` 表示是否启动，`reason` 记录实际分支。首提早于扫描结束且 `blocks_after_start > 0` 才有后续扫描块可重叠。首提记录首次尝试，`capture_done` 记录最后一批搬运完成。Host 的同步等待为 `rpc_sync_end - sync_begin`，Parasite 等待主线程发布的空闲时间为 `wait_host_ns`。两条时间线可能重叠。冻结时长仍按 `thaw - frozen` 计算。
+
 ## 增量检查点如何引用父代
 
 三组在写出增量镜像时只用直接父代的 pagemap 核对地址范围。比如 CP3 引用 CP2 的一页，即使 CP2 的该条目又引用 CP1，CP2 的条目也足以证明该地址有记录。保存 CP3 时无需再解析 CP1 的 pagemap，也无需探读父代的页面数据。原生组在冻结内检查，两个 Copy 组在解冻后检查。
@@ -143,7 +151,7 @@ R2 在目标进程树冻结后启动预扫，在注入前停止。预扫只公�
 1. 冻结前发现同时支持 Memory Move 和 Batch 的共享用户 WQ。按设备内队列序号、设备编号交错排列。两组使用同一筛选规则。主机及目标进程都必须能打开这些设备，目标地址空间自行建立 WQ 映射。
 2. 本地使用 4 GiB 的 1 GiB HugeTLB memfd，按 MAP_SHARED 和 MAP_POPULATE 映射。外部分配沿用 daemon_memfd 数据、所有者和租约 FD，包括 CRIU_DSA_ARENA_FD、OWNER_FD、LOCK_FD、BACKEND、SIZE、ID、TASK、GENERATION 和可选 EPOCH，均使用 CRIU_DSA_ARENA_ 前缀。CRIU_DSA_REQUIRE_ARENA=1 要求复用外部缓冲区。日志记录分配方式、布局和可读的 NUMA 映射。
 3. 为头部及 64 个槽位预留空间，接着是 16 MiB 的任务区，页面区按 4 KiB 对齐。末尾保留 4 KiB、8 MiB 和默认 88 MiB 元数据空间。CRIU_DSA_FG_META_REGION_BYTES 只调整预留量。容量不足直接报错。
-4. 冻结后按原生条件选页，每 512 次扫描决策集中生成区间。PE_PARENT 只占页映射条目。相邻且属性兼容的 PE_PRESENT 页合并成任务。每个地址空间扫描完后只发一次同步 RPC。CRIU 已经映射的共享内存由主机用同一提交器同步处理。独立辅助进程中无法保留的共享内存计划会报错。
+4. 冻结后按原生条件选页，每 512 次扫描决策集中生成区间。PE_PARENT 只占页映射条目。相邻且属性兼容的 PE_PRESENT 页合并成任务。每个私有地址空间使用一次 RPC，默认扫描完后发起，开启流水线时可提前发起。CRIU 已经映射的共享内存由主机用同一提交器同步处理。独立辅助进程中无法保留的共享内存计划会报错。
 5. 每窗口至多 128 个 Copy WD，单条至多 128 KiB，每批至多 32 条，传输和批量上限取所有可用 WQ 的共同限制。构建完本窗口再提交。仅当提交成功时推进轮询游标，跨窗口、跨地址空间延续。忙时在原队列重试，按窗口检查超时。逐条核对完成状态、批内完成数和总长度。
 6. 全部捕获及必要进程状态采集完成后解冻。主线程按页映射顺序从缓冲区写 pages 文件，核对实际 I/O 模式，处理短写并执行 fsync。仅 direct 模式查询 STATX_DIOALIGN 并检查每次写入的对齐。页映射、其余镜像、stats-dump 与目录也同步。最后以原子更名发布 inventory.img，完成目录同步后才登记成功。使用本地支持同步语义的存储。禁用压缩、流式输出、去重、懒迁移和 page server。
 7. /run/criu-dsa-copy.PID 用于互斥并记录上一次成功发布的进程和镜像标识。开始新一轮时使旧标识失效。磁盘发布或 post-dump 钩子失败时撤销本轮 inventory，不能用它作父镜像。若请求的父镜像与有效标识不符，本轮删除新目录中的父链接并强制全量，输出 fallback=1。避免其他工具同时重置目标的软脏位。恢复不依赖该运行时文件。
@@ -188,6 +196,9 @@ DSA Copy 开启 Host 扫描时，R1 和 R2 先输出 `DSA_SCAN_EDGES`，再以 `
 cc -std=gnu11 -Wall -Wextra -Werror -O1 -g -fsanitize=address,undefined \
     -iquote criu/include test/others/dsa-copy/engine.c -o /tmp/dsa-copy-test
 /tmp/dsa-copy-test
+cc -O2 -Wall -Werror -iquote criu/include test/others/dsa-copy/pipeline-engine.c -o /tmp/dsa-pipeline-test
+/tmp/dsa-pipeline-test
+python3 -B test/others/dsa-copy/test_pipeline.py
 ~~~
 
 

@@ -71,12 +71,84 @@ def check_smaps(row):
         raise ValueError("invalid smaps prefetch timing")
 
 
+PIPE_FIELDS = """dump_pid generation epoch image requested active reason trace resident host_cpu parasite_cpu
+    scan_begin scan_end scan_close_end first_publish last_publish publish_count first_tasks first_bytes last_bytes blocks_after_start
+    rpc_start parasite_ready first_submit capture_done sync_begin rpc_sync_end wait_host_ns wait_count
+    max_wait_ns task_count bytes copy_wd submissions retries fault_resubmits""".split()
+PIPE_KEY = ("dump_pid", "generation", "epoch")
+
+
+def check_pipeline(row):
+    images = row["pipeline"]
+    if len(images) != row.get("pipeline_images", len(images)) or not images:
+        raise ValueError("missing private capture record")
+    previous = row["entry"]
+    seen = set()
+    for p in images:
+        if not all(k in p for k in PIPE_FIELDS) or any(v < 0 for k, v in p.items() if k != "reason"):
+            raise ValueError("invalid pipeline fields")
+        if p["image"] in seen or any(p[k] != images[0][k] for k in PIPE_KEY + ("requested", "resident")):
+            raise ValueError("inconsistent private capture identity")
+        seen.add(p["image"])
+        if p["trace"] != 1 or p["resident"] > 1 or p["requested"] > 1 or p["active"] > 1:
+            raise ValueError("invalid pipeline mode")
+        begin, end, close = p["scan_begin"], p["scan_end"], p["scan_close_end"]
+        start, ready, submit, done = p["rpc_start"], p["parasite_ready"], p["first_submit"], p["capture_done"]
+        sync, finish = p["sync_begin"], p["rpc_sync_end"]
+        if not (previous <= begin <= end <= close <= sync <= finish <= row["thaw"] and
+                start <= ready <= finish and start <= sync):
+            raise ValueError("unordered private scan or RPC")
+        previous = finish
+        if p["bytes"]:
+            copies = p["copy_wd"] - p["fault_resubmits"]
+            if not (0 < p["task_count"] <= copies and copies * 4096 <= p["bytes"] <= copies * row["move_max"]
+                    and p["bytes"] % 4096 == 0 and ready <= submit <= done <= finish
+                    and 0 < p["submissions"] <= p["copy_wd"] and
+                    (row["batch"] or p["submissions"] == p["copy_wd"])):
+                raise ValueError("inconsistent private copy or completion")
+        elif any(p[k] for k in ("task_count", "first_submit", "capture_done", "copy_wd",
+                                "submissions", "fault_resubmits", "retries")):
+            raise ValueError("activity on an empty image")
+        if p["active"]:
+            if not (p["requested"] and not row["batch"] and p["reason"] == "streaming" and
+                    begin <= p["first_publish"] <= start <= end <= p["last_publish"] <= close and
+                    0 < p["publish_count"] <= p["task_count"] and
+                    0 < p["first_tasks"] <= p["task_count"] and
+                    (p["first_tasks"] >= row["window"] or p["first_bytes"] >= row["window"] * row["move_max"]) and
+                    p["first_tasks"] * 4096 <= p["first_bytes"] <= p["bytes"] - p["last_bytes"] and
+                    p["first_bytes"] % 4096 == p["last_bytes"] % 4096 == 0 and
+                    (p["publish_count"] == 1) == (p["first_bytes"] == p["bytes"]) and
+                    p["publish_count"] <= 1 + p["blocks_after_start"] and
+                    p["max_wait_ns"] <= p["wait_host_ns"] <= finish - ready and
+                    (p["wait_count"] or not p["wait_host_ns"])):
+                raise ValueError("invalid streaming publication")
+        else:
+            expected = ("serial" if not p["requested"] else "batch" if row["batch"] else
+                        "below_threshold" if p["bytes"] else "empty")
+            if p["reason"] != expected or start < close or any(p.get(k) for k in (
+                    "first_publish", "last_publish", "publish_count", "first_tasks", "first_bytes", "last_bytes",
+                    "blocks_after_start", "wait_host_ns", "wait_count", "max_wait_ns")):
+                raise ValueError("invalid serial capture")
+            if expected == "below_threshold" and (p["task_count"] >= row["window"] or
+                                                  p["bytes"] >= row["window"] * row["move_max"]):
+                raise ValueError("missed pipeline threshold")
+    if row["ready"] != images[0]["scan_end"] or row["submit"] != next(
+            (p["first_submit"] for p in images if p["first_submit"]), 0):
+        raise ValueError("private scan and checkpoint edges disagree")
+    # Host shmem is counted in the dump but is not a private RPC.
+    for k in ("task_count", "bytes", "copy_wd", "submissions", "retries", "fault_resubmits"):
+        if sum(p[k] for p in images) > row["tasks" if k == "task_count" else k]:
+            raise ValueError("private capture exceeds dump totals")
+
+
 def check_edges(row):
     if row["mode"] != "copy" or not row.get("host_scan") or row["phase_timing"] != 0:
         raise ValueError("invalid fixed scan mode")
     if not 0 < row["frozen"] <= row["entry"] <= row["ready"] <= row["thaw"] or row["frozen"] == row["thaw"]:
         raise ValueError("unordered scan timestamps")
-    if bool(row["submit"]) != bool(row["submissions"]) or (
+    if "pipeline" in row:
+        check_pipeline(row)
+    elif bool(row["submit"]) != bool(row["submissions"]) or (
             row["submit"] and not row["ready"] <= row["submit"] <= row["thaw"]):
         raise ValueError("invalid first submission")
     if any(row[k] < 0 for k in EDGE_COUNTS) or row["regions"] > row["range_pages"] or (
@@ -158,17 +230,31 @@ def check(row):
 def rows(log):
     pending = edges = early = None
     workers = []
+    images = []
     for line in log:
-        for name in ("DSA_SCAN_EARLY", "DSA_SCAN_WORKER", "DSA_SCAN_EDGES", "DSA_COPY_RESULT", "DSA_COPY_NS", "DSA_NATIVE_NS"):
+        for name in ("DSA_PIPELINE", "DSA_PRE_SCAN", "DSA_POST_THAW", "DSA_SCAN_EARLY", "DSA_SCAN_WORKER",
+                     "DSA_SCAN_EDGES", "DSA_COPY_RESULT", "DSA_COPY_NS", "DSA_NATIVE_NS"):
             if name + " " in line:
                 break
         else:
             continue
         parts = line.split(name + " ", 1)[1].split()
+        if name in ("DSA_PRE_SCAN", "DSA_POST_THAW"):
+            if images:
+                record = dict(token.split("=", 1) for token in parts)
+                fields = PIPE_KEY + (("resident", "trace") if name == "DSA_POST_THAW" else ())
+                if any(int(record.get(k, -1)) != images[0].get(k) for k in fields):
+                    raise ValueError("pipeline and host trace identity differ")
+            continue
         entry = {k: v if k in ("mode", "reason") else int(v)
                  for k, v in (token.split("=", 1) for token in parts)}
         if len(entry) != len(parts):
             raise ValueError(f"duplicate field in {name}")
+        if name == "DSA_PIPELINE":
+            if pending or workers or early or edges:
+                raise ValueError("misplaced pipeline record")
+            images.append(entry)
+            continue
         if any(k in entry for k in L2_COUNTS) and (
                 name != "DSA_SCAN_EARLY" or not all(k in entry for k in L2_COUNTS)):
             raise ValueError("misplaced or incomplete second-level counts")
@@ -200,15 +286,17 @@ def rows(log):
                     raise ValueError("duplicate scan field")
                 entry.update(edges)
                 entry.update(early or {})
+                if images or "pipeline_images" in edges:
+                    entry["pipeline"], images = images, []
                 edges = early = None
                 check(entry)
                 yield entry
-            elif early:
+            elif early or images:
                 raise ValueError("missing scan edges")
             else:
                 pending = entry
             continue
-        if early or edges:
+        if early or edges or images:
             raise ValueError("mixed timing records")
         if any(k in entry for k in SMAPS_FIELDS + SCAN_FIELDS):
             raise ValueError("prefetch and scan counters must be in DSA_COPY_RESULT")
@@ -223,7 +311,7 @@ def rows(log):
             entry["mode"] = "native"
         check(entry)
         yield entry
-    if pending is not None or workers or early or edges:
+    if pending is not None or workers or early or edges or images:
         raise ValueError("truncated log")
 
 
@@ -258,6 +346,13 @@ def summarize(group):
         result.update(dict.fromkeys(SMAPS_COUNTS))
         result.update(dict.fromkeys(k + "_ms" for k in SMAPS_TIMES))
     if "phase_timing" in first:
+        if "pipeline" in first:
+            images = [p for r in group for p in r["pipeline"]]
+            result.update(pipeline_requested=images[0]["requested"], private_images=len(images),
+                          pipeline_active=sum(p["active"] for p in images),
+                          early_submit=sum(0 < p["first_submit"] < p["scan_end"] for p in images),
+                          early_with_more_blocks=sum(p["active"] and p["blocks_after_start"] > 0 and
+                                                     0 < p["first_submit"] < p["scan_end"] for p in images))
         counts.extend(EDGE_COUNTS + ("tasks", "parent_bytes", "copy_wd", "batch_wd", "submissions",
                                      "retries", "fault_resubmits"))
         result.update({k: first[k] for k in ("phase_timing", "prefault", "batch", "window", "move_max",
@@ -321,7 +416,8 @@ def main():
                              f"got {r.get('smaps_prefetch', 'missing')}")
             keys = ("mode", "incremental", "fallback", "batch", "window", "move_max", "batch_max", "wqs",
                     "smaps_prefetch") + SCAN_GROUP
-            groups[tuple(r.get(k) for k in keys), "prefault_ns" in r,
+            requested = r["pipeline"][0]["requested"] if "pipeline" in r else None
+            groups[tuple(r.get(k) for k in keys), requested, "prefault_ns" in r,
                    "phase_timing" in r, "early_begin" in r, "l2_candidate_pages" in r].append(r)
     print(json.dumps([summarize(group) for group in groups.values()], indent=2))
 
