@@ -556,7 +556,7 @@ int dc_begin(pid_t pid)
 	if (dc_copying) {
 #if defined(__x86_64__) && !defined(__ILP32__)
 		dc.resident = service && !strcmp(service, "1");
-		dc_scan_stats.trace = dc.resident && dc_scan_stats.fixed_edges;
+		dc_scan_stats.trace = dc_scan_stats.fixed_edges;
 		if (dc.resident) {
 			dc.memory.layout = !strcmp(layout, "packed") ? DC_MEM_PACKED : DC_MEM_SPARSE;
 			dc.memory.dir = -1;
@@ -1022,6 +1022,8 @@ int dc_publish(void)
 		goto fail;
 	if (dc.resident && describe_capture())
 		goto fail;
+	if (dc_scan_stats.trace)
+		dc.post.images_begin_ns = dc_now();
 	for (im = dc.head; im; im = im->next) {
 		u64 start = dc_scan_stats.trace ? dc_now() : 0;
 
@@ -1142,13 +1144,15 @@ int dc_complete(int error)
 		h->incremental = dc.incremental;
 		h->parent_generation = dc.incremental ? dc.key.generation - 1 : 0;
 		h->magic = DC_MS_MAGIC;
-		pr_msg("DSA_INMEM staged=1 generation=%llu epoch=%llu coverage=%llu ranges=%llu\n",
-		       (unsigned long long)dc.key.generation, (unsigned long long)dc.key.epoch,
-		       (unsigned long long)h->coverage_count, (unsigned long long)h->range_count);
-		return 0;
 	}
-	if (!error)
-		return update_memory();
+	if (!error) {
+		if (dc.resident || dc_scan_stats.trace)
+			pr_msg("DSA_INMEM staged=%d generation=%llu epoch=%llu coverage=%llu ranges=%llu\n",
+			       dc.resident, (unsigned long long)dc.key.generation, (unsigned long long)dc.key.epoch,
+			       dc.resident ? (unsigned long long)dc.meta->coverage_count : 0ULL,
+			       dc.resident ? (unsigned long long)dc.meta->range_count : 0ULL);
+		return dc.resident ? 0 : update_memory();
+	}
 	dir = get_service_fd(IMG_FD_OFF);
 
 	if (dc.staged) {
@@ -1192,9 +1196,10 @@ static void report(void)
 		pr_msg("DSA_PRE_SCAN generation=%llu epoch=%llu dump_pid=%d" DC_PRE_FIELDS(DC_LABEL) "\n",
 		       (unsigned long long)dc.key.generation, (unsigned long long)dc.key.epoch,
 		       dc.host DC_PRE_FIELDS(DC_PRE));
-		pr_msg("DSA_POST_THAW generation=%llu epoch=%llu dump_pid=%d" DC_POST_FIELDS(DC_LABEL) "\n",
+		pr_msg("DSA_POST_THAW generation=%llu epoch=%llu dump_pid=%d" DC_POST_FIELDS(DC_LABEL)
+		       " inventory_ns=%llu resident=%d trace=%d\n",
 		       (unsigned long long)dc.key.generation, (unsigned long long)dc.key.epoch,
-		       dc.host DC_POST_FIELDS(DC_POST));
+		       dc.host DC_POST_FIELDS(DC_POST), (unsigned long long)dc.published, dc.resident, dc_scan_stats.trace);
 #undef DC_LABEL
 #undef DC_PRE
 #undef DC_POST

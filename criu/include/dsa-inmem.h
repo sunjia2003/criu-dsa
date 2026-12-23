@@ -26,7 +26,7 @@ void dc_memory_close(struct dc_memory *m);
 
 #define DC_POST_FIELDS(X) \
 	X(walk_end_ns) X(sort_begin_ns) X(sort_end_ns) X(coverage_end_ns) X(ranges_end_ns) \
-	X(runs_before_sort) X(images_end_ns) X(sync_end_ns) X(image_ns) X(page_write_ns) X(page_sync_ns) X(page_bytes)
+	X(runs_before_sort) X(images_begin_ns) X(images_end_ns) X(sync_end_ns) X(image_ns) X(page_write_ns) X(page_sync_ns) X(page_bytes)
 struct dc_post_stats {
 #define DC_FIELD(name) uint64_t name;
 	DC_POST_FIELDS(DC_FIELD)

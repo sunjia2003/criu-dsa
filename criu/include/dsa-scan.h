@@ -51,7 +51,7 @@ u64 dc_scan_now(void);
 u64 dc_thread_now(void);
 void dc_front_end(void);
 
-/* Only the first private scan in a resident, fixed-edge dump. */
+/* Only the first private scan in a fixed-edge dump. */
 static inline bool dc_front_active(void)
 {
 	return dc_scan_stats.trace && !dc_scan_stats.entry;
