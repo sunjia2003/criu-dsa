@@ -2,6 +2,7 @@
 #define __CR_PIE_DSA_COPY_H__
 #if defined(__x86_64__) && !defined(__ILP32__)
 #include <time.h>
+#include <asm/unistd.h>
 
 static inline u64 dc_now(void)
 {
@@ -24,6 +25,19 @@ static inline void *dc_map(unsigned long len, int prot, int flags, int fd)
 #include "../include/dsa-copy-portal.h"
 #include "../include/dsa-copy-engine.h"
 
+/* Compel's x86-64 syscall set has no getcpu wrapper. */
+static inline int dc_current_cpu(void)
+{
+	unsigned int cpu;
+	long ret;
+
+	asm volatile("syscall"
+		     : "=a"(ret), "=m"(cpu)
+		     : "0"((long)__NR_getcpu), "D"(&cpu), "S"(0L), "d"(0L)
+		     : "rcx", "r11", "cc", "memory");
+	return ret ? -1 : (int)cpu;
+}
+
 static int dsa_copy(struct parasite_dump_pages_args *args)
 {
 	int fd = recv_fd(parasite_get_rpc_sock());
@@ -34,7 +48,11 @@ static int dsa_copy(struct parasite_dump_pages_args *args)
 		return -1;
 	map = dc_map(DC_ARENA_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd);
 	if (map) {
-		ret = dc_execute(pargs_copy(args), map);
+		struct dc_rpc *a = pargs_copy(args);
+
+		if (a->skip_timing && !a->cpu)
+			a->result.parasite_cpu = dc_current_cpu();
+		ret = dc_execute(a, map);
 		if (sys_munmap(map, DC_ARENA_BYTES))
 			ret = -1;
 	}

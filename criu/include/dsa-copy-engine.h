@@ -125,14 +125,83 @@ static int dc_copy_cpu(struct dc_rpc *a, void *arena, const struct dc_task *task
 	return 0;
 }
 
+/* No outstanding device operations while waiting for the next prefix. */
+static int dc_claim(const struct dc_header *hdr, struct dc_rpc *a, u32 pos, u32 *available, int *done)
+{
+	struct dc_result *r = &a->result;
+	u64 start = 0;
+	u32 spins = 0;
+
+	for (;;) {
+		u32 progress = __atomic_load_n(&hdr->progress, __ATOMIC_ACQUIRE);
+		u32 end = progress & DC_PROGRESS_MASK;
+
+		if ((progress & DC_PROGRESS_CANCEL) || end < a->first + pos || end - a->first > a->count)
+			return -1;
+		if (end != a->first + pos || (progress & DC_PROGRESS_DONE)) {
+			*available = end - a->first;
+			*done = !!(progress & DC_PROGRESS_DONE);
+			break;
+		}
+		if (!start && !(start = dc_now()))
+			return -1;
+		if (dc_expired(&start, &spins))
+			return -1;
+	}
+	if (start) {
+		u64 end = dc_now(), elapsed = end - start;
+
+		if (end < start)
+			return -1;
+		r->wait_host_ns += elapsed;
+		r->wait_count++;
+		if (elapsed > r->max_wait_ns)
+			r->max_wait_ns = elapsed;
+	}
+	return 0;
+}
+
+/* Full dumps touch the newly claimed prefix only. Serial captures claim
+ * the entire image at once, including newly mapped host shmem. */
+static int dc_prefault(struct dc_rpc *a, const struct dc_task *tasks, u32 pos, u32 end, u64 produced)
+{
+	u64 begin = a->skip_timing ? 0 : dc_now();
+
+	for (; pos < end; pos++) {
+		const struct dc_task *t = &tasks[pos];
+		const volatile unsigned char *src = (void *)(unsigned long)t->src_addr;
+		u64 k;
+
+		produced += t->copy_len;
+		if (!t->copy_len || t->copy_len % 4096 || produced > a->length ||
+		    t->src_addr + t->copy_len < t->src_addr)
+			return -1;
+		for (k = 0; k < t->copy_len; k += 4096)
+			(void)src[k];
+	}
+	if (!a->skip_timing) {
+		u64 finish = dc_now();
+
+		if (!begin || finish < begin)
+			return -1;
+		a->result.prefault_ns = finish - begin;
+	}
+	return 0;
+}
+
 static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_window *w)
 {
 	struct dc_result *r = &a->result;
 	const struct dc_config *c = &a->cfg;
 	const struct dc_task *tasks = arena + DC_TASK_OFFSET;
+	const struct dc_header *hdr = arena;
 	u32 pos = 0, part = 0, pending = 0;
+	u32 available = a->streaming ? 0 : a->count;
+	int done = !a->streaming;
 	u64 produced = 0;
 
+	if (a->streaming && (a->cpu || c->batch || !a->skip_timing))
+		return -1;
 	if (a->cpu) {
 		if (c->nr_wq || c->batch || a->cursor)
 			return -1;
@@ -145,39 +214,28 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 	    a->offset < DC_DATA_OFFSET || (u64)a->offset + a->length > DC_ARENA_BYTES)
 		return -1;
 	tasks += a->first;
-	/* Match the full system's first-touch policy for full capture.
-	 * Shared mappings newly mapped in the host also need source PTEs. */
-	if (a->prefault) {
-		u64 begin = a->skip_timing ? 0 : dc_now();
-		u32 i;
-
-		for (i = 0; i < a->count; i++) {
-			const volatile unsigned char *src = (void *)(unsigned long)tasks[i].src_addr;
-			u64 k;
-
-			if (!tasks[i].copy_len || tasks[i].copy_len % 4096 ||
-			    tasks[i].copy_len > a->length || tasks[i].src_addr + tasks[i].copy_len < tasks[i].src_addr)
-				return -1;
-			for (k = 0; k < tasks[i].copy_len; k += 4096)
-				(void)src[k];
-		}
-		if (!a->skip_timing) {
-			u64 end = dc_now();
-
-			if (!begin || end < begin)
-				return -1;
-			r->prefault_ns = end - begin;
-		}
-	}
+	if (!a->streaming && a->prefault && dc_prefault(a, tasks, 0, available, 0))
+		return -1;
 	if (a->cpu)
 		return dc_copy_cpu(a, arena, tasks);
-	while (pos < a->count || pending) {
+	while (pos < available || pending || !done) {
 		u32 n = pending, groups = 0, i, accepted;
 		u64 begin = a->skip_timing ? 0 : dc_now(), submit, wait;
 		int failed = 0;
 
+		if (!pending && pos == available) {
+			if (dc_claim(hdr, a, pos, &available, &done))
+				return -1;
+			if (pos == available) /* DONE without a tail */
+				break;
+			if (a->prefault && dc_prefault(a, tasks, pos, available, produced))
+				return -1;
+		}
+		/* A large prefix can span many windows. Stop between drained windows. */
+		if (a->streaming && (__atomic_load_n(&hdr->progress, __ATOMIC_RELAXED) & DC_PROGRESS_CANCEL))
+			return -1;
 		/* Finish this window's faulted moves before starting another. */
-		while (!pending && n < DC_WINDOW && pos < a->count) {
+		while (!pending && n < DC_WINDOW && pos < available) {
 			struct dsa_hw_desc *wd = &w->copy[n];
 			const struct dc_task *task = &tasks[pos];
 			u32 len = task->copy_len - part;
@@ -272,6 +330,8 @@ drain:
 		}
 		if (failed)
 			return -1;
+		if (a->streaming && !pending && pos == available)
+			r->capture_done = dc_now();
 		r->copies += n;
 		r->batches += groups;
 		if (!a->skip_timing) {
@@ -285,7 +345,7 @@ drain:
 		}
 	}
 	r->completed = pos;
-	return produced == a->length && r->bytes == produced ? 0 : -1;
+	return (a->streaming || produced == a->length) && r->bytes == produced ? 0 : -1;
 }
 
 /* A shared WQ must be opened in the submitting address space (SVA/PASID).
@@ -315,7 +375,11 @@ static inline int dc_execute(struct dc_rpc *a, void *arena)
 			goto out;
 		}
 	}
+	if (a->skip_timing)
+		a->result.parasite_ready = dc_now();
 	ret = dc_run(a, arena, portals, w);
+	if (!ret && a->skip_timing && !a->streaming && a->result.submissions)
+		a->result.capture_done = dc_now();
 out:
 	while (i) {
 		i--;
