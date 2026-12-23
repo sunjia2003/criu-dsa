@@ -40,16 +40,21 @@ static inline int dc_current_cpu(void)
 
 static int dsa_copy(struct parasite_dump_pages_args *args)
 {
-	int fd = recv_fd(parasite_get_rpc_sock());
+	struct dc_rpc *a = pargs_copy(args);
 	void *map;
-	int ret = -1;
+	int fd, ret = -1;
 
+	if (a->skip_timing)
+		a->result.parasite_enter = dc_now();
+	fd = recv_fd(parasite_get_rpc_sock());
 	if (fd < 0)
 		return -1;
+	if (a->skip_timing)
+		a->result.fd_received = dc_now();
 	map = dc_map(DC_ARENA_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd);
 	if (map) {
-		struct dc_rpc *a = pargs_copy(args);
-
+		if (a->skip_timing)
+			a->result.arena_mapped = dc_now();
 		if (a->skip_timing && !a->cpu)
 			a->result.parasite_cpu = dc_current_cpu();
 		ret = dc_execute(a, map);

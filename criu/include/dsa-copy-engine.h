@@ -154,6 +154,8 @@ static int dc_claim(const struct dc_header *hdr, struct dc_rpc *a, u32 pos, u32 
 		if (end < start)
 			return -1;
 		r->wait_host_ns += elapsed;
+		if (!pos)
+			r->first_wait_ns = elapsed;
 		r->wait_count++;
 		if (elapsed > r->max_wait_ns)
 			r->max_wait_ns = elapsed;
@@ -362,14 +364,22 @@ static inline int dc_execute(struct dc_rpc *a, void *arena)
 		return dc_run(a, arena, (void *)0, (void *)0);
 	if (a->cfg.nr_wq > DC_MAX_WQS)
 		return -1;
+	if (a->skip_timing)
+		a->result.window_begin = dc_now();
 	w = dc_map(sizeof(*w), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1);
 	if (!w)
 		return -1;
+	if (a->skip_timing)
+		a->result.window_mapped = dc_now();
 	for (; i < a->cfg.nr_wq; i++) {
 		fds[i] = dc_open(a->cfg.paths[i]);
+		if (a->skip_timing && i < DC_TRACE_WQS)
+			a->result.wq_open_end[i] = dc_now();
 		if (fds[i] < 0)
 			goto out;
 		portals[i] = dc_map(4096, PROT_WRITE, MAP_SHARED | MAP_POPULATE, fds[i]);
+		if (a->skip_timing && i < DC_TRACE_WQS)
+			a->result.wq_map_end[i] = dc_now();
 		if (!portals[i]) {
 			dc_close(fds[i]);
 			goto out;

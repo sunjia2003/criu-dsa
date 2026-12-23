@@ -8,6 +8,7 @@
 #define DC_TASK_BYTES  (16U << 20)
 #define DC_DATA_OFFSET ((DC_TASK_OFFSET + DC_TASK_BYTES + 4095U) & ~4095U)
 #define DC_MAX_WQS     64U
+#define DC_TRACE_WQS   4U
 #define DC_WINDOW      128U
 #define DC_BATCH_MAX   32U
 #define DC_MOVE_MAX    (128U << 10)
@@ -37,7 +38,9 @@ struct dc_result {
 	u64 build_ns, submit_ns, wait_ns, cpu_ns, prefault_ns;
 	u64 copies, batches, submissions, retries, bytes, fault_resubmits;
 	u32 completed, status;
-	u64 parasite_ready, capture_done, wait_host_ns, wait_count, max_wait_ns;
+	u64 parasite_enter, fd_received, arena_mapped, window_begin, window_mapped;
+	u64 wq_open_end[DC_TRACE_WQS], wq_map_end[DC_TRACE_WQS];
+	u64 parasite_ready, capture_done, wait_host_ns, first_wait_ns, wait_count, max_wait_ns;
 	int parasite_cpu;
 };
 

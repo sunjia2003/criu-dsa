@@ -19,7 +19,8 @@ typedef uint64_t u64;
 static unsigned char src[SPAN + 4 * 4096] __attribute__((aligned(4096)));
 static struct dc_header *hdr;
 static u32 queued, opened, closed;
-static u64 ticks;
+static u64 ticks, last_capture;
+static struct dc_result *running;
 static enum { EMPTY_TAIL, FINAL_TAIL, CANCEL, TIMEOUT, CANCEL_WINDOW } scenario;
 
 static void publish(u32 end)
@@ -36,8 +37,10 @@ static u64 dc_now(void)
 	ticks++;
 	if (scenario == TIMEOUT)
 		return ticks * 6000000000ULL;
-	if (ticks == 4) {
-		assert(queued == DC_WINDOW + 2);
+	if (!running || last_capture == running->capture_done)
+		return ticks;
+	last_capture = running->capture_done;
+	if (queued == DC_WINDOW + 2) {
 		if (scenario == CANCEL) {
 			publish(DC_PROGRESS_CANCEL | (FIRST + 1));
 		} else {
@@ -47,7 +50,7 @@ static u64 dc_now(void)
 			t[FIRST + 2] = (struct dc_task){ (uintptr_t)(src + SPAN + 8192), 4096, 0 };
 			publish((FIRST + 3) | (scenario == FINAL_TAIL ? DC_PROGRESS_DONE : 0));
 		}
-	} else if (ticks == 7) {
+	} else {
 		assert(scenario == EMPTY_TAIL && queued == DC_WINDOW + 4);
 		publish(DC_PROGRESS_DONE | (FIRST + 3));
 	}
@@ -115,6 +118,8 @@ static void check(int mode, int prefault)
 	int ret;
 
 	scenario = mode;
+	running = r;
+	last_capture = 0;
 	ticks = queued = opened = closed = 0;
 	memset(dst, 0, a.length);
 	memset(tasks, 0, (FIRST + a.count) * sizeof(*tasks));
@@ -128,7 +133,9 @@ static void check(int mode, int prefault)
 		return;
 	}
 	assert(!ret && r->completed == 3 && r->bytes == SPAN + 8192);
-	assert(r->parasite_ready == 1 && r->first_submit == 2 && r->capture_done == 6);
+	assert(r->window_begin < r->window_mapped && r->window_mapped < r->wq_open_end[0]);
+	assert(r->wq_map_end[2] < r->parasite_ready && r->parasite_ready < r->first_submit);
+	assert(!r->wq_open_end[3] && !r->wq_map_end[3] && r->first_submit < r->capture_done);
 	assert(r->wait_count == (mode == EMPTY_TAIL ? 2 : 1));
 	assert(r->wait_host_ns == r->wait_count && r->max_wait_ns == 1);
 	assert(r->fault_resubmits == 1 && r->copies == DC_WINDOW + 4 && r->submissions == r->copies);
@@ -145,14 +152,18 @@ static void check_serial(int empty)
 	struct dc_task *tasks = (void *)hdr + DC_TASK_OFFSET;
 
 	scenario = EMPTY_TAIL;
+	running = NULL;
 	ticks = queued = opened = closed = 0;
 	tasks[FIRST] = (struct dc_task){ (uintptr_t)src, MOVE, 0 };
 	publish(DC_PROGRESS_CANCEL); /* serial must ignore progress */
 	assert(!dc_execute(&a, hdr));
 	assert(opened == 3 && closed == 3 && queued == a.count);
 	assert(a.result.completed == a.count && a.result.bytes == a.length && !a.result.wait_count);
-	assert(a.result.parasite_ready == 1);
-	assert(a.result.first_submit == (empty ? 0 : 2) && a.result.capture_done == (empty ? 0 : 3));
+	assert(a.result.parasite_ready > a.result.wq_map_end[2]);
+	if (empty)
+		assert(!a.result.first_submit && !a.result.capture_done);
+	else
+		assert(a.result.parasite_ready < a.result.first_submit && a.result.first_submit < a.result.capture_done);
 }
 
 int main(void)
@@ -171,6 +182,7 @@ int main(void)
 		check(i, 1);
 	}
 
+	running = NULL;
 	/* Reject progress outside this image and prevent writes past capacity. */
 	publish(DC_PROGRESS_DONE | (FIRST - 1));
 	assert(dc_run(&a, hdr, NULL, &window));

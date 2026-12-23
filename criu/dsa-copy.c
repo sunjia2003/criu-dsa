@@ -54,7 +54,8 @@ struct dc_pipeline {
 	bool enabled, active;
 	int host_cpu;
 	u32 published_end, published_bytes, publish_count, first_tasks, first_bytes, last_bytes, blocks_after_start;
-	u64 scan_begin, scan_end, scan_close_end;
+	u64 private_begin, scan_begin, scan_end, scan_close_end;
+	u64 call_end, fd_sent;
 	u64 first_publish, last_publish, rpc_start, sync_begin, rpc_sync_end;
 	struct dc_result result;
 };
@@ -752,6 +753,8 @@ static int start_rpc(struct dc_pipeline *p)
 		p->rpc_start = dc_now();
 	if (compel_rpc_call(PARASITE_CMD_DSA_COPY, p->ctl))
 		return -1;
+	if (dc_scan_stats.fixed_edges)
+		p->call_end = dc_now();
 	if (compel_util_send_fd(p->ctl, dc.fd)) {
 		struct pollfd sk = { .fd = compel_rpc_sock(p->ctl), .events = POLLIN };
 
@@ -763,6 +766,8 @@ static int start_rpc(struct dc_pipeline *p)
 			pr_err("Unexpected success after failed arena FD delivery\n");
 		return -1;
 	}
+	if (dc_scan_stats.fixed_edges)
+		p->fd_sent = dc_now();
 	return 0;
 }
 
@@ -851,6 +856,8 @@ void dc_private_begin(struct dc_image *im, struct parasite_ctl *ctl, struct dc_r
 {
 	struct dc_pipeline *p = &im->pipe;
 
+	if (dc_scan_stats.fixed_edges)
+		p->private_begin = dc_now();
 	p->ctl = ctl;
 	p->rpc = rpc;
 	p->enabled = dc.pipeline && dc_copying && dc_scan_stats.fixed_edges && !dc.cpu && !dc.cfg.batch;
@@ -946,6 +953,10 @@ static void report_pipeline(const struct dc_image *im)
 #define DC_U(x) (unsigned long long)(x)
 	pr_msg("DSA_PIPELINE dump_pid=%d generation=%llu epoch=%llu image=%lu "
 	       "requested=%d active=%d reason=%s trace=%d resident=%d host_cpu=%d parasite_cpu=%d "
+	       "private_begin=%llu call_end=%llu fd_sent=%llu first_wait_ns=%llu "
+	       "parasite_enter=%llu fd_received=%llu arena_mapped=%llu window_begin=%llu window_mapped=%llu "
+	       "wq_open_end_0=%llu wq_map_end_0=%llu wq_open_end_1=%llu wq_map_end_1=%llu "
+	       "wq_open_end_2=%llu wq_map_end_2=%llu wq_open_end_3=%llu wq_map_end_3=%llu "
 	       "scan_begin=%llu scan_end=%llu scan_close_end=%llu first_publish=%llu last_publish=%llu "
 	       "publish_count=%u first_tasks=%u first_bytes=%u last_bytes=%u blocks_after_start=%u "
 	       "rpc_start=%llu parasite_ready=%llu first_submit=%llu capture_done=%llu "
@@ -953,6 +964,11 @@ static void report_pipeline(const struct dc_image *im)
 	       "task_count=%u bytes=%llu copy_wd=%llu submissions=%llu retries=%llu fault_resubmits=%llu\n",
 	       dc.host, DC_U(dc.key.generation), DC_U(dc.key.epoch), im->id,
 	       dc.pipeline, p->active, reason, dc_scan_stats.trace, dc.resident, p->host_cpu, r->parasite_cpu,
+	       DC_U(p->private_begin), DC_U(p->call_end), DC_U(p->fd_sent), DC_U(r->first_wait_ns),
+	       DC_U(r->parasite_enter), DC_U(r->fd_received), DC_U(r->arena_mapped),
+	       DC_U(r->window_begin), DC_U(r->window_mapped),
+	       DC_U(r->wq_open_end[0]), DC_U(r->wq_map_end[0]), DC_U(r->wq_open_end[1]), DC_U(r->wq_map_end[1]),
+	       DC_U(r->wq_open_end[2]), DC_U(r->wq_map_end[2]), DC_U(r->wq_open_end[3]), DC_U(r->wq_map_end[3]),
 	       DC_U(p->scan_begin), DC_U(p->scan_end), DC_U(p->scan_close_end),
 	       DC_U(p->first_publish), DC_U(p->last_publish), p->publish_count, p->first_tasks, p->first_bytes, p->last_bytes,
 	       p->blocks_after_start, DC_U(p->rpc_start), DC_U(r->parasite_ready), DC_U(r->first_submit),
