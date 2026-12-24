@@ -13,6 +13,8 @@
 #define DC_BATCH_MAX   32U
 #define DC_MOVE_MAX    (128U << 10)
 
+enum dc_copy_schedule { DC_RR, DC_BATCH_RR };
+
 struct dc_task {
 	u64 src_addr;
 	u32 copy_len;
@@ -40,6 +42,7 @@ struct dc_result {
 	u64 first_submit;
 	u64 build_ns, submit_ns, wait_ns, cpu_ns, prefault_ns;
 	u64 copies, batches, submissions, retries, bytes, fault_resubmits;
+	u32 windows, batch_windows, short_windows;
 	u32 completed, status;
 	u64 parasite_enter, fd_received, arena_mapped, window_begin, window_mapped;
 	u64 wq_open_end[DC_TRACE_WQS], wq_map_end[DC_TRACE_WQS];
@@ -53,7 +56,7 @@ struct dc_result {
  * respectively. Only dc_header.progress changes during the RPC. */
 struct dc_rpc {
 	struct dc_config cfg;
-	u32 cursor, first, count, offset, length, prefault, cpu, skip_timing, streaming;
+	u32 cursor, first, count, offset, length, prefault, cpu, skip_timing, streaming, schedule;
 	struct dc_result result;
 };
 #endif

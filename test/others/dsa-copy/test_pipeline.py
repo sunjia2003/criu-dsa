@@ -39,6 +39,21 @@ def startup(p, early=1):
 
 
 class TestPipeline(unittest.TestCase):
+    def test_dynamic_batch(self):
+        row = trace(STREAM, submit=16)
+        row.update(copy_sched=1, windows=1, short_windows=0, batch_windows=1,
+                   batch_wd=4, submissions=4, bytes=524288, tasks=128)
+        p = row["pipeline"][0]
+        p.update(copy_sched=1, copy_effective=1, windows=1, short_windows=0, batch_windows=1,
+                 batch_wd=4, submissions=4, bytes=524288, task_count=128, first_tasks=128, first_bytes=524288)
+        summary.check(row)
+        for changes in [dict(submissions=3), dict(batch_wd=3), dict(copy_effective=0), dict(windows=2),
+                        dict(fault_resubmits=1), dict(short_windows=1)]:
+            with self.assertRaises(ValueError):
+                summary.check(dict(row, pipeline=[dict(p, **changes)]))
+        with self.assertRaises(ValueError):
+            list(summary.rows(["DSA_POST_THAW fg_backend=3"]))
+
     def test_init_before_scan(self):
         p = startup(dict(STREAM, first_publish=16, first_submit=18))
         p["first_wait_ns"] = 1

@@ -202,6 +202,8 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 	int done = !a->streaming;
 	u64 produced = 0;
 
+	if (a->schedule > DC_BATCH_RR || (a->schedule && !a->streaming))
+		return -1;
 	if (a->streaming && (a->cpu || c->batch || !a->skip_timing))
 		return -1;
 	if (a->cpu) {
@@ -221,7 +223,9 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 	if (a->cpu)
 		return dc_copy_cpu(a, arena, tasks);
 	while (pos < available || pending || !done) {
-		u32 n = pending, groups = 0, i, accepted;
+		u32 n = pending, groups = 0, i, accepted, step = c->batch_max;
+		u64 start_bytes = produced;
+		int use_batch = c->batch;
 		u64 begin = a->skip_timing ? 0 : dc_now(), submit, wait;
 		int failed = 0;
 
@@ -261,12 +265,26 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 			}
 			n++;
 		}
-		for (i = 0; c->batch && i + 1 < n; i += c->batch_max) {
+		/* Decide once for the currently published prefix. A streaming
+		 * retry contains only incomplete suffixes, sent individually. */
+		if (a->streaming && !pending) {
+			r->windows++;
+			r->short_windows += n < DC_WINDOW;
+			if (a->schedule == DC_BATCH_RR) {
+				u32 share = n / c->nr_wq;
+
+				if (step > share)
+					step = share;
+				use_batch = step >= 2 && produced - start_bytes <= (u64)n * 16384;
+				r->batch_windows += use_batch;
+			}
+		}
+		for (i = 0; use_batch && i + 1 < n; i += step) {
 			struct dsa_hw_desc *wd = &w->outer[groups];
 
 			dc_init_wd(wd, &w->group[groups++], DSA_OPCODE_BATCH);
 			wd->desc_list_addr = (unsigned long)&w->copy[i];
-			wd->desc_count = n - i < c->batch_max ? n - i : c->batch_max;
+			wd->desc_count = n - i < step ? n - i : step;
 		}
 		/* Publish the entire window before the first doorbell. */
 		asm volatile("sfence" ::: "memory");
@@ -274,8 +292,8 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 		if (a->skip_timing && !r->first_submit)
 			r->first_submit = dc_now();
 		for (i = 0; i < n;) {
-			struct dsa_hw_desc *wd = c->batch && n - i > 1 ?
-							 &w->outer[i / c->batch_max] :
+			struct dsa_hw_desc *wd = use_batch && n - i > 1 ?
+							 &w->outer[i / step] :
 							 &w->copy[i];
 			u32 spins = 0;
 
@@ -301,8 +319,8 @@ drain:
 			u32 first = i, before = pending, count = 1;
 			int outer = DSA_COMP_SUCCESS;
 
-			if (c->batch && accepted - i > 1) {
-				u32 group = i / c->batch_max;
+			if (use_batch && accepted - i > 1) {
+				u32 group = i / step;
 
 				count = w->outer[group].desc_count;
 				outer = dc_wait(&w->group[group], &wait);

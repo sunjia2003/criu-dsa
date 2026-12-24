@@ -86,7 +86,7 @@ static struct {
 	struct dc_key key;
 	struct dc_meta *meta;
 	bool resident;
-	unsigned int pipeline;
+	unsigned int pipeline, schedule;
 	struct dc_identity parent, current;
 	struct dc_image *head, *tail;
 	u32 cursor, ntasks, nr_private;
@@ -533,12 +533,22 @@ int dc_begin(pid_t pid)
 
 	const char *service = getenv("CRIU_DSA_MEMORY_SERVICE");
 	const char *pipeline = getenv("CRIU_DSA_PIPELINE");
+	const char *schedule = getenv("CRIU_DSA_COPY_SCHED");
 
 	int backend = dc_backend_id();
 
 	if (backend < 0 || (backend && (!service || strcmp(service, "1") || !layout || strcmp(layout, "sparse") ||
 				       dc_fg_conflict() || opts.image_io_mode != IMAGE_IO_DIRECT))) {
 		pr_err("Invalid Compare configuration (requires resident sparse, direct I/O)\n");
+		return -1;
+	}
+	if (schedule && strcmp(schedule, "rr") && strcmp(schedule, "batch_rr")) {
+		pr_err("Expected CRIU_DSA_COPY_SCHED=rr or batch_rr\n");
+		return -1;
+	}
+	if (schedule && ((batch && strcmp(batch, "0")) ||
+			 (!strcmp(schedule, "batch_rr") && (!mode || strcmp(mode, "1") || !pipeline || *pipeline == '0')))) {
+		pr_err("Copy scheduling conflicts with fixed Batch or non-streaming capture\n");
 		return -1;
 	}
 	if (pipeline && strcmp(pipeline, "0") && strcmp(pipeline, "1") && strcmp(pipeline, "2")) {
@@ -593,6 +603,11 @@ int dc_begin(pid_t pid)
 	if (smaps_prefetch_configure(dc_copying) || dc_scan_configure(dc_copying))
 		return -1;
 	dc_scan_stats.fixed_edges = dc_scan_stats.workers && !dc.cpu;
+	dc.schedule = schedule && !strcmp(schedule, "batch_rr") ? DC_BATCH_RR : DC_RR;
+	if (dc.schedule && !dc_scan_stats.fixed_edges) {
+		pr_err("Dynamic Batch requires private streaming capture\n");
+		return -1;
+	}
 	dc.cfg.batch = batch && *batch == '1';
 	if (dc.cpu && dc.cfg.batch) {
 		pr_err("CPU shared-buffer capture cannot use DSA Batch\n");
@@ -769,6 +784,7 @@ static void prepare_capture(struct dc_image *im, struct dc_rpc *rpc, bool privat
 				.first = im->first,
 				.prefault = !private || !dc.incremental,
 				.streaming = stream,
+				.schedule = private && stream ? dc.schedule : DC_RR,
 				.count = stream ? DC_TASK_BYTES / sizeof(struct dc_task) - im->first :
 						  dc.ntasks - im->first,
 				.offset = im->offset,
@@ -846,6 +862,9 @@ static int capture_result(struct dc_image *im, struct dc_rpc *rpc, bool private,
 	dc.ns[DC_WAIT] += r->wait_ns;
 	dc.cursor = rpc->cursor;
 	dc.result.cpu_ns += r->cpu_ns;
+	dc.result.windows += r->windows;
+	dc.result.batch_windows += r->batch_windows;
+	dc.result.short_windows += r->short_windows;
 	dc.result.copies += r->copies;
 	dc.result.batches += r->batches;
 	dc.result.submissions += r->submissions;
@@ -1047,7 +1066,8 @@ static void report_pipeline(const struct dc_image *im)
 	       "publish_count=%u first_tasks=%u first_bytes=%u last_bytes=%u blocks_after_start=%u "
 	       "rpc_start=%llu parasite_ready=%llu first_submit=%llu capture_done=%llu "
 	       "sync_begin=%llu rpc_sync_end=%llu wait_host_ns=%llu wait_count=%llu max_wait_ns=%llu "
-	       "task_count=%u bytes=%llu copy_wd=%llu submissions=%llu retries=%llu fault_resubmits=%llu\n",
+	       "task_count=%u bytes=%llu copy_wd=%llu submissions=%llu retries=%llu fault_resubmits=%llu "
+	       "copy_sched=%u copy_effective=%u batch_wd=%llu windows=%u batch_windows=%u short_windows=%u\n",
 	       dc.host, DC_U(dc.key.generation), DC_U(dc.key.epoch), im->id,
 	       !!dc.pipeline, p->active, reason, dc_scan_stats.trace, dc.resident, p->host_cpu, r->parasite_cpu,
 	       p->init_early, DC_U(p->host_ready_seen), DC_U(p->private_begin), DC_U(p->call_end), DC_U(p->fd_sent), DC_U(r->first_wait_ns),
@@ -1061,7 +1081,8 @@ static void report_pipeline(const struct dc_image *im)
 	       DC_U(r->capture_done), DC_U(p->sync_begin), DC_U(p->rpc_sync_end),
 	       DC_U(r->wait_host_ns), DC_U(r->wait_count), DC_U(r->max_wait_ns),
 	       r->completed, DC_U(r->bytes), DC_U(r->copies), DC_U(r->submissions), DC_U(r->retries),
-	       DC_U(r->fault_resubmits));
+	       DC_U(r->fault_resubmits), dc.schedule, p->active ? dc.schedule : DC_RR, DC_U(r->batches),
+	       r->windows, r->batch_windows, r->short_windows);
 #undef DC_U
 }
 
@@ -1747,6 +1768,7 @@ static void report(void)
 		       s->total.regions, s->total.pread_pages, !dc.incremental, sched_getcpu(), dc.nr_private);
 	}
 	pr_msg("DSA_COPY_RESULT mode=%s batch=%u incremental=%d fallback=%d wqs=%u window=%u move_max=%u batch_max=%u "
+	       "copy_sched=%u windows=%u batch_windows=%u short_windows=%u "
 	       "tasks=%u copy_wd=%llu batch_wd=%llu submissions=%llu retries=%llu bytes=%llu parent_bytes=%llu "
 	       "cpu_ns=%llu prefault_ns=%llu fault_resubmits=%llu "
 	       "smaps_prefetch=%d smaps_targets=%zu smaps_used=%zu smaps_bytes=%llu smaps_cpu=%d "
@@ -1755,8 +1777,8 @@ static void report(void)
 	       "scan_blocks=%llu scan_pages=%llu scan_present=%llu scan_parent=%llu scan_runs=%llu "
 	       "scan_serial_pages=%llu\n",
 	       dc.cpu ? "cpu" : "copy", dc.cfg.batch, dc.incremental, dc.fallback, dc.cfg.nr_wq, dc.cpu ? 0 : DC_WINDOW,
-	       dc.cfg.move_max, dc.cfg.batch_max,
-	       dc.ntasks, (unsigned long long)dc.result.copies, (unsigned long long)dc.result.batches,
+	       dc.cfg.move_max, dc.cfg.batch_max, dc.schedule, dc.result.windows,
+	       dc.result.batch_windows, dc.result.short_windows, dc.ntasks, (unsigned long long)dc.result.copies, (unsigned long long)dc.result.batches,
 	       (unsigned long long)dc.result.submissions, (unsigned long long)dc.result.retries,
 	       (unsigned long long)dc.written, (unsigned long long)dc.parent_bytes, (unsigned long long)dc.result.cpu_ns,
 	       (unsigned long long)dc.result.prefault_ns, (unsigned long long)dc.result.fault_resubmits,

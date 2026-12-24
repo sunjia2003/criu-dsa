@@ -18,11 +18,12 @@ static u64 ticks;
 static u32 skip_timing;
 static unsigned char *fault_src, *fault_dst;
 static unsigned int fault_mask, retried;
-static void *queues[] = { (void *)1, (void *)2, (void *)3 };
+static void *queues[] = { (void *)1, (void *)2, (void *)3, (void *)4 };
+static unsigned int nrq = 3;
 
 static u64 dc_now(void)
 {
-	ticks += fault == 3 || fault == 4 ? 6000000000ULL : 1;
+	ticks += fault == 3 || fault == 4 || fault == 5 ? 6000000000ULL : 1;
 	return ticks;
 }
 
@@ -91,8 +92,8 @@ static void complete(const struct dsa_hw_desc *wd)
 
 static int dc_enqueue(void *portal, const struct dsa_hw_desc *wd)
 {
-	assert(queues[(first_queue + accepted) % 3] == portal);
-	if (!(attempts++ % 2) || fault == 3)
+	assert(queues[(first_queue + accepted) % nrq] == portal);
+	if (!(attempts++ % 2) || fault == 3 || (fault == 5 && accepted == 2))
 		return 1;
 	if (fault != 4)
 		complete(wd);
@@ -231,6 +232,40 @@ static void check_cpu(void)
 	assert(!munmap(arena, DC_DATA_OFFSET + 4096 + 16384));
 }
 
+static void dynamic(u32 n, u32 size, u32 max, u32 groups, u32 singles, u32 fail)
+{
+	static struct dc_window w;
+	static unsigned char src[DC_WINDOW * DC_MOVE_MAX] __attribute__((aligned(4096)));
+	struct dc_rpc a = { .cfg = { 4, size, max, 0, {} }, .offset = DC_DATA_OFFSET,
+		.count = 1, .length = n * size, .streaming = 1, .skip_timing = 1, .schedule = DC_BATCH_RR };
+	void *base = mmap(NULL, a.offset + a.length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	struct dc_task *task = base + DC_TASK_OFFSET;
+	int ret;
+
+	assert(base != MAP_FAILED);
+	nrq = 4;
+	fault = fail;
+	accepted = attempts = retried = first_queue = 0;
+	fault_src = src;
+	fault_dst = base + a.offset;
+	fault_mask = (1U << 7) | 1;
+	for (u32 j = 0; j < a.length; j++)
+		src[j] = j % 251;
+	*task = (struct dc_task){ (uintptr_t)src, a.length, 0 };
+	((struct dc_header *)base)->progress = DC_PROGRESS_DONE | 1;
+	ret = dc_run(&a, base, queues, &w);
+	if (fail == 5 || fail == 2) {
+		assert(ret && accepted == (fail == 5 ? 2 : groups));
+	} else {
+		assert(!ret && a.result.windows == 1 && a.result.short_windows == (n < DC_WINDOW));
+		assert(a.result.batch_windows == !!groups && a.result.batches == groups);
+		assert(a.result.submissions == groups + singles && a.result.retries == accepted);
+		assert(a.result.fault_resubmits == (fail ? 2 : 0) && (!fail || retried == fault_mask));
+		assert(a.result.bytes == a.length && !memcmp(fault_dst, src, a.length));
+	}
+	assert(!munmap(base, a.offset + a.length));
+}
+
 int main(void)
 {
 	unsigned int i, mode;
@@ -256,6 +291,16 @@ int main(void)
 	check(257, 1, 32, 4096, 0);
 	check(33, 1, 32, 4096, 3);
 	check(33, 1, 32, 4096, 4);
+	dynamic(128, 4096, 32, 4, 0, 0);
+	dynamic(64, 16384, 32, 4, 0, 0);
+	dynamic(64, 20480, 32, 0, 64, 0);
+	dynamic(8, DC_MOVE_MAX, 32, 0, 8, 0);
+	dynamic(7, 4096, 32, 0, 7, 0);
+	dynamic(29, 4096, 7, 4, 1, 0);
+	dynamic(8, 8192, 32, 4, 2, 7);
+	dynamic(8, 8192, 32, 4, 2, 8);
+	dynamic(128, 4096, 32, 4, 0, 2);
+	dynamic(128, 4096, 32, 4, 0, 5);
 	puts("DSA-Copy window tests passed");
 	return 0;
 }

@@ -204,6 +204,9 @@ int main(void)
 	assert(!a.result.submissions);
 	check_serial(1);
 	check_serial(0);
+	a.schedule = DC_BATCH_RR;
+	publish(DC_PROGRESS_CANCEL | FIRST);
+	assert(dc_run(&a, hdr, NULL, &window) && !a.result.submissions);
 	assert(!munmap(hdr, len));
 	puts("DSA-Copy pipeline consumer tests passed");
 	return 0;

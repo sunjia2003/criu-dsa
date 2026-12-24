@@ -135,6 +135,41 @@ def check_stream(p, row):
         raise ValueError("invalid threshold publication")
 
 
+WINDOW_KEYS = ("windows", "batch_windows", "short_windows")
+
+
+def check_schedule(p, row, private):
+    """Legacy records have no schedule. Fixed Batch may combine retries."""
+    if "copy_sched" not in row:
+        if "copy_sched" in p or any(k in p for k in WINDOW_KEYS):
+            raise ValueError("unpaired copy schedule")
+        return
+    sched = row["copy_sched"]
+    if (sched not in (0, 1) or (sched and row["batch"]) or p.get("copy_sched") != sched or
+            not all(k in p for k in (*WINDOW_KEYS, "batch_wd"))):
+        raise ValueError("invalid copy schedule")
+    active = not private or p["active"]
+    effective = sched if active else 0
+    if private and p.get("copy_effective") != effective:
+        raise ValueError("incorrect private strategy")
+    n, grouped, short = (p[k] for k in WINDOW_KEYS)
+    w, s, g, r = (p[k] for k in ("copy_wd", "submissions", "batch_wd", "fault_resubmits"))
+    if not (0 <= grouped <= n and 0 <= short <= n and 0 <= g <= s <= w and 0 <= r <= w):
+        raise ValueError("invalid copy counter")
+    if private:
+        full = (n - short) * row["window"]
+        if active and not full + short <= w - r <= full + short * (row["window"] - 1):
+            raise ValueError("bad private window accounting")
+        if not active and n:
+            raise ValueError("serial RPC counted as streaming")
+    if not row["batch"]:
+        if ((not effective and (g or grouped)) or bool(grouped) != bool(g) or
+                grouped > g or s - g < r or not 2*g <= w - s + g <= g * row["batch_max"]):
+            raise ValueError("invalid dynamic batches")
+    elif grouped or not 2*g <= w - s + g <= g * row["batch_max"]:
+        raise ValueError("invalid fixed batches")
+
+
 def check_pipeline(row):
     images = row["pipeline"]
     if len(images) != row.get("pipeline_images", len(images)) or not images:
@@ -146,6 +181,7 @@ def check_pipeline(row):
             raise ValueError("invalid pipeline fields")
         if p["image"] in seen or any(p[k] != images[0][k] for k in PIPE_KEY + ("requested", "resident")):
             raise ValueError("inconsistent private capture identity")
+        check_schedule(p, row, True)
         check_initialization(p, previous, row["wqs"])
         if p.get("init_early", 0) != images[0].get("init_early", 0):
             raise ValueError("mixed startup modes")
@@ -164,7 +200,7 @@ def check_pipeline(row):
             if not (0 < p["task_count"] <= copies and copies * 4096 <= p["bytes"] <= copies * row["move_max"]
                     and p["bytes"] % 4096 == 0 and ready <= submit <= done <= finish
                     and 0 < p["submissions"] <= p["copy_wd"] and
-                    (row["batch"] or p["submissions"] == p["copy_wd"])):
+                    (row["batch"] or p.get("copy_effective") or p["submissions"] == p["copy_wd"])):
                 raise ValueError("inconsistent private copy or completion")
         elif any(p[k] for k in ("task_count", "first_submit", "capture_done", "copy_wd",
                                 "submissions", "fault_resubmits", "retries")):
@@ -184,6 +220,11 @@ def check_pipeline(row):
     if row["ready"] != images[0]["scan_end"] or row["submit"] != next(
             (p["first_submit"] for p in images if p["first_submit"]), 0):
         raise ValueError("private scan and checkpoint edges disagree")
+    if "copy_sched" in row:
+        if any(sum(p[k] for p in images) != row[k] for k in WINDOW_KEYS):
+            raise ValueError("inconsistent window totals")
+        if not row["batch"] and sum(p["batch_wd"] for p in images) != row["batch_wd"]:
+            raise ValueError("dynamic Batch outside private stream")
     # Host shmem is counted in the dump but is not a private RPC.
     for k in ("task_count", "bytes", "copy_wd", "submissions", "retries", "fault_resubmits"):
         if sum(p[k] for p in images) > row["tasks" if k == "task_count" else k]:
@@ -267,7 +308,8 @@ def check(row):
     original = copies - recovered
     if recovered < 0 or not row["tasks"] <= original or not original * 4096 <= row["bytes"] <= original * row["move_max"]:
         raise ValueError("inconsistent copy lengths")
-    if row["batch"] == 0:
+    check_schedule(row, row, False)
+    if row["batch"] == 0 and not row.get("copy_sched"):
         if groups or submits != copies:
             raise ValueError("inconsistent single submissions")
     else:
@@ -376,7 +418,7 @@ def rows(log):
             entry["mode"] = "native"
         check(entry)
         yield entry
-    if pending is not None or workers or early or edges or images:
+    if pending is not None or workers or early or edges or images or post is not None:
         raise ValueError("truncated log")
 
 
@@ -386,6 +428,9 @@ def summarize(group):
     counts = ["bytes"]
     result = {"mode": first["mode"], "incremental": first["incremental"],
               "fallback": first.get("fallback", 0), "samples": len(group)}
+    if "copy_sched" in first:
+        result["copy_sched"] = first["copy_sched"]
+        counts.extend(WINDOW_KEYS)
     if any(r.get(k) != first.get(k) for r in group for k in SCAN_GROUP):
         raise ValueError("mixed host scan configurations or participation")
     result.update({k: first.get(k) for k in SCAN_GROUP})
@@ -481,7 +526,7 @@ def main():
                 parser.error(f"{log.name}: expected smaps_prefetch={args.expect_smaps_prefetch}, "
                              f"got {r.get('smaps_prefetch', 'missing')}")
             keys = ("mode", "incremental", "fallback", "batch", "window", "move_max", "batch_max", "wqs",
-                    "smaps_prefetch", "fg_backend") + SCAN_GROUP
+                    "smaps_prefetch", "fg_backend", "copy_sched") + SCAN_GROUP
             requested = r["pipeline"][0]["requested"] if "pipeline" in r else None
             init_early = r["pipeline"][0].get("init_early", 0) if "pipeline" in r else 0
             groups[tuple(r.get(k) for k in keys), requested, init_early, "prefault_ns" in r,
