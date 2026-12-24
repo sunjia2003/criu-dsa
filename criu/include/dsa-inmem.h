@@ -41,6 +41,7 @@ struct rusage;
 struct dc_store;
 struct dc_store *dc_store_create(struct dc_memory *m);
 void dc_store_destroy(struct dc_store *store);
+void dc_warm_parent(struct dc_store *store, unsigned int private_type, int control, struct dc_warm_stats *s);
 int dc_resident_update(struct dc_memory *m, struct dc_store *store, const struct dc_meta *h,
 		       const unsigned char *arena, struct dc_ms_stats *s, const struct rusage *before);
 int dc_service_main(void);

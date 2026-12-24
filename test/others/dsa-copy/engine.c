@@ -15,6 +15,7 @@ typedef uint64_t u64;
 
 static unsigned int accepted, attempts, first_queue, fault;
 static u64 ticks;
+static struct dc_header *cancel_after_batch;
 static u32 skip_timing;
 static unsigned char *fault_src, *fault_dst;
 static unsigned int fault_mask, retried;
@@ -97,6 +98,10 @@ static int dc_enqueue(void *portal, const struct dsa_hw_desc *wd)
 		return 1;
 	if (fault != 4)
 		complete(wd);
+	if (cancel_after_batch && !accepted) {
+		assert(wd->opcode == DSA_OPCODE_BATCH);
+		cancel_after_batch->progress = DC_PROGRESS_CANCEL | 1;
+	}
 	accepted++;
 	return 0;
 }
@@ -244,7 +249,8 @@ static void dynamic(u32 n, u32 size, u32 max, u32 groups, u32 singles, u32 fail)
 
 	assert(base != MAP_FAILED);
 	nrq = 4;
-	fault = fail;
+	cancel_after_batch = fail == 13 ? base : NULL;
+	fault = fail == 13 ? 0 : fail;
 	accepted = attempts = retried = first_queue = 0;
 	fault_src = src;
 	fault_dst = base + a.offset;
@@ -252,9 +258,13 @@ static void dynamic(u32 n, u32 size, u32 max, u32 groups, u32 singles, u32 fail)
 	for (u32 j = 0; j < a.length; j++)
 		src[j] = j % 251;
 	*task = (struct dc_task){ (uintptr_t)src, a.length, 0 };
-	((struct dc_header *)base)->progress = DC_PROGRESS_DONE | 1;
+	((struct dc_header *)base)->progress = (cancel_after_batch ? 0 : DC_PROGRESS_DONE) | 1;
 	ret = dc_run(&a, base, queues, &w);
-	if (fail == 5 || fail == 2) {
+	if (cancel_after_batch) {
+		assert(ret && accepted == groups && a.result.bytes == a.length);
+		assert(!memcmp(fault_dst, src, a.length));
+		cancel_after_batch = NULL;
+	} else if (fail == 5 || fail == 2) {
 		assert(ret && accepted == (fail == 5 ? 2 : groups));
 	} else {
 		assert(!ret && a.result.windows == 1 && a.result.short_windows == (n < DC_WINDOW));
@@ -301,6 +311,7 @@ int main(void)
 	dynamic(8, 8192, 32, 4, 2, 8);
 	dynamic(128, 4096, 32, 4, 0, 2);
 	dynamic(128, 4096, 32, 4, 0, 5);
+	dynamic(128, 4096, 32, 4, 0, 13);
 	puts("DSA-Copy window tests passed");
 	return 0;
 }

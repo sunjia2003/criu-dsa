@@ -23,6 +23,20 @@ def build(log, target):
                     'test/others/dsa-copy/fg.c', 'criu/dsa-inmem.c', '-o', target], cwd=ROOT, check=True)
 
 
+def populate_failure(target):
+    """Test process only. Reject the parent read hint, leave other advice unchanged."""
+    subprocess.run(['cc', '-shared', '-fPIC', '-x', 'c', '-', '-o', target], check=True, text=True, input="""
+#include <errno.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int madvise(void *p, size_t n, int op) {
+    if (op == MADV_POPULATE_READ) { errno = ENOMEM; return -1; }
+    return syscall(SYS_madvise, p, n, op);
+}
+""")
+
+
 if __name__ == '__main__':
     assert __debug__
     expected = None
@@ -38,6 +52,8 @@ if __name__ == '__main__':
                 for fault in faults:
                     with TemporaryDirectory(dir='/dev/shm') as store, TemporaryDirectory(dir=tmp) as disk:
                         env = dict(os.environ, CRIU_DSA_FG_COMPARE_BACKEND=backend, CRIU_DSA_RESIZE=strategy)
+                        if backend == 'dsa':
+                            env.update(CRIU_DSA_COPY_SCHED='batch_rr', CRIU_DSA_PARENT_PREFAULT='1')
                         out = subprocess.check_output([host, ROOT/'criu/criu', store, fault],
                                                       env=env, cwd=disk, timeout=30)
                         if not fault:
@@ -45,3 +61,11 @@ if __name__ == '__main__':
                                 expected = out
                             assert out == expected
                         print(backend, strategy, fault or hashlib.sha256(out).hexdigest(), 'PASS', flush=True)
+                        if backend == 'dsa':
+                            lib = Path(tmp) / 'fail-populate.so'
+                            populate_failure(lib)
+                            with TemporaryDirectory(dir='/dev/shm') as fresh, TemporaryDirectory(dir=tmp) as path:
+                                failed = dict(env, LD_PRELOAD=str(lib), FG_TEST_FAIL_POPULATE='1')
+                                assert subprocess.check_output([host, ROOT/'criu/criu', fresh], env=failed,
+                                                               cwd=path, timeout=30) == expected
+                            print('Compare after POPULATE_READ failure PASS')

@@ -537,7 +537,8 @@ int dc_begin(pid_t pid)
 
 	int backend = dc_backend_id();
 
-	if (backend < 0 || (backend && (!service || strcmp(service, "1") || !layout || strcmp(layout, "sparse") ||
+	if (dc_warm_enabled() < 0 || (dc_warm_enabled() && backend != DC_DSA) ||
+	    backend < 0 || (backend && (!service || strcmp(service, "1") || !layout || strcmp(layout, "sparse") ||
 				       dc_fg_conflict() || opts.image_io_mode != IMAGE_IO_DIRECT))) {
 		pr_err("Invalid Compare configuration (requires resident sparse, direct I/O)\n");
 		return -1;

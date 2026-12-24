@@ -1,5 +1,7 @@
 /* One live store for a chain, including partial writes and forced remap failure. */
 #include <assert.h>
+#include <unistd.h>
+#include <sys/socket.h>
 #include "criu/dsa-inmem.c"
 
 #define PAGE 4096
@@ -109,6 +111,54 @@ static struct dc_ms_stats generation(struct dc_store *store, struct dc_memory *m
 	return s;
 }
 
+static void check_warm(struct dc_store *store, int phase)
+{
+	struct dc_warm_stats s = { .warm_deadline_ns = UINT64_MAX };
+	int fd[2];
+	char byte;
+	if (store->active.h.layout != DC_MEM_SPARSE)
+		return;
+	assert(!socketpair(AF_UNIX, SOCK_SEQPACKET, 0, fd));
+	if (phase == 1) {
+		assert(write(fd[1], "D", 1) == 1);
+		dc_warm_parent(store, 0, fd[0], &s);
+		assert(s.warm_status == DC_WARM_INTERRUPTED && !s.warm_bytes);
+		assert(read(fd[0], &byte, 1) == 1 && byte == 'D');
+		s.warm_deadline_ns = 1;
+		dc_warm_parent(store, 0, fd[0], &s);
+		assert(s.warm_status == DC_WARM_DEADLINE && !s.warm_blocks);
+		/* Resume after the first page across a forced MREMAP_FIXED. */
+		store->warm_id = 111;
+		store->warm_addr = PAGE * 2;
+	} else if (phase == 3) {
+		dc_warm_parent(store, 0, fd[0], &s);
+		assert(s.warm_status == DC_WARM_DONE && s.warm_bytes == 2 * PAGE);
+		s = (struct dc_warm_stats){ .warm_deadline_ns = UINT64_MAX };
+		dc_warm_parent(store, 0, fd[0], &s);
+		assert(s.warm_status == DC_WARM_FINISHED && !s.warm_bytes);
+	} else {
+		struct backing *b = &store->active.files[0];
+		unsigned char *saved = b->map;
+		store->warmed = false;
+		store->warm_addr = 0;
+		dc_warm_parent(store, 0, fd[0], &s);
+		assert(s.warm_status == DC_WARM_DONE && s.warm_bytes == 2 * PAGE && s.warm_blocks == 2);
+		/* Use an unmapped address to fail POPULATE_READ. No bytes credited. */
+		store->warmed = false;
+		store->warm_addr = 0;
+		b->map = mmap(NULL, b->len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		assert(b->map != MAP_FAILED && !munmap(b->map, b->len));
+		s = (struct dc_warm_stats){ .warm_deadline_ns = UINT64_MAX };
+		dc_warm_parent(store, 0, fd[0], &s);
+		b->map = saved;
+		assert(s.warm_status == DC_WARM_ERROR && s.warm_errno && !s.warm_bytes);
+		dc_warm_parent(store, 0, fd[0], &s);
+		assert(s.warm_status == DC_WARM_DISABLED && !s.warm_blocks);
+	}
+	close(fd[0]);
+	close(fd[1]);
+}
+
 int main(int argc, char **argv)
 {
 	struct dc_memory m;
@@ -124,6 +174,7 @@ int main(int argc, char **argv)
 	s = generation(store, &m, 1, "AB", "AB", 0);
 	assert(s.open_count == 1 && s.mmap_count == 1 && s.new_file_write_bytes == 2 * PAGE);
 	assert(!s.grow_count && !s.rebuild_count && !short_write);
+	check_warm(store, 1);
 	assert(s.write_mode ? (s.pwrite_syscalls == 3 && s.pwrite_ranges == 1 && !s.copy_calls)
 			    : (!s.pwrite_syscalls && s.copy_calls == 1));
 	s = generation(store, &m, 2, "C-", "CB", 0);
@@ -132,6 +183,7 @@ int main(int argc, char **argv)
 	assert(s.grow_count == 1 && s.grow_bytes == PAGE && s.prefix_write_bytes == PAGE && s.tail_write_bytes == PAGE);
 	assert(s.remap_attempts == store->remap && s.rebuild_count == !store->remap);
 	assert(s.remap_moved == store->remap);
+	check_warm(store, 3);
 	s = generation(store, &m, 4, "F-", "FD", 0);
 	assert(s.shrink_count == 1 && s.shrink_bytes == PAGE && s.prefix_write_bytes == PAGE);
 	assert(s.remap_same == store->remap);
@@ -141,6 +193,7 @@ int main(int argc, char **argv)
 	assert(s.remap_errno_first == (store->remap ? ENOMEM : 0));
 	s = generation(store, &m, 6, "-.-", "F.G", 0);
 	assert(m.layout == DC_MEM_PACKED ? m.moved == PAGE : s.hole_bytes == PAGE);
+	check_warm(store, 6);
 	s = generation(store, &m, 7, "-H-", "FHG", 0);
 	assert(m.layout != DC_MEM_PACKED || m.moved == PAGE);
 	s = generation(store, &m, 8, "---", "FHG", 1);

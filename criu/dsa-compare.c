@@ -257,10 +257,15 @@ static int collect_slot(struct dc_fg *fg, struct fg_slot *slot, struct dc_ms_sta
 			if (i >= completed) {
 				if (code)
 					return -1;
+				s->compare_unissued++;
 			} else {
-				s->compare_nobof++;
 				if (fault_page(span, cr))
 					return -1;
+				s->compare_nobof++;
+				if (((cr->fault_info >> 1) & 7) == 1)
+					s->compare_raw_faults++;
+				else
+					s->compare_parent_faults++;
 			}
 			if (++span->attempts > 32 || requeue(d, span))
 				return -1;

@@ -54,7 +54,36 @@ void print_on_level(unsigned level, const char *fmt, ...)
 
 #define N 15
 #define P 4096
-static unsigned char raw[N][P], previous[N][P], decoded[N][P];
+static unsigned char raw[N][P] __attribute__((aligned(P))), previous[N][P], decoded[N][P];
+
+/* Feed the same captured bytes to the sidecar writer in both Copy modes. */
+static void capture(unsigned char *arena, int n)
+{
+	const char *sched = getenv("CRIU_DSA_COPY_SCHED");
+	struct dc_rpc rpc = { .count = n + 1, .length = (n + 1) * P, .offset = DC_DATA_OFFSET,
+			      .streaming = 1, .skip_timing = 1 };
+	struct dc_task *tasks = (void *)(arena + DC_TASK_OFFSET);
+	unsigned char *dst = arena + DC_DATA_OFFSET;
+	int i;
+
+	if (!sched || dc_backend_id() != DC_DSA) {
+		memcpy(dst, raw, n * P);
+		memcpy(dst + n * P, raw[13], P);
+		return;
+	}
+	assert(!dc_discover(&rpc.cfg, 0xa) && rpc.cfg.nr_wq == 4);
+	rpc.schedule = !strcmp(sched, "batch_rr") ? DC_BATCH_RR : DC_RR;
+	memset(dst, 0x7e, rpc.length);
+	for (i = 0; i <= n; ++i)
+		tasks[i] = (struct dc_task){ (uintptr_t)raw[i == n ? 13 : i], P, 0 };
+	((struct dc_header *)arena)->progress = DC_PROGRESS_DONE | rpc.count;
+	assert(!dc_execute(&rpc, arena) && rpc.result.bytes == rpc.length);
+	assert(!memcmp(dst, raw, n * P) && !memcmp(dst + n * P, raw[13], P));
+	assert(!!rpc.result.batches == !!rpc.schedule);
+	fprintf(stderr, "COPY_TEST sched=%s bytes=%llu batch=%llu submits=%llu\n", sched,
+		(unsigned long long)rpc.length, (unsigned long long)rpc.result.batches,
+		(unsigned long long)rpc.result.submissions);
+}
 
 static void envnum(const char *key, int val)
 {
@@ -249,6 +278,7 @@ int main(int argc, char **argv)
 	close(pair[1]);
 	assert(recv(pair[0], &msg, sizeof(msg), 0) == sizeof(msg));
 	assert(msg.op == DC_STARTED && msg.version == DC_MS_VERSION && msg.backend == (unsigned int)mode);
+	assert(msg.warm_enabled == dc_warm_enabled());
 	dc.arena = a;
 	dc.limit = off;
 	dc.control = pair[0];
@@ -266,8 +296,7 @@ int main(int argc, char **argv)
 			memset(raw[4], 0, P); /* punch; no coverage in generation 6 */
 		if (gen == 7)
 			memset(raw[4], 0xa5, P); /* same address reused after the hole */
-		memcpy(a + DC_DATA_OFFSET, raw, n * P);
-		memcpy(a + DC_DATA_OFFSET + n * P, raw[13], P);
+		capture(a, n);
 		memcpy(a + DC_DATA_OFFSET + (n + 1) * P, raw[14], P);
 		*h = (struct dc_meta){ .version = DC_MS_VERSION, .key = key, .layout = DC_MEM_SPARSE,
 			.incremental = gen > 1 && gen != 8, .parent_generation = gen == 8 ? 0 : gen - 1,
@@ -357,6 +386,37 @@ int main(int argc, char **argv)
 			break;
 		}
 		assert(msg.op == DC_DONE && !msg.error);
+		assert(msg.stats.compare_raw_faults + msg.stats.compare_parent_faults == msg.stats.compare_nobof);
+		if (dc_warm_enabled()) {
+			const struct dc_warm_stats *idle = &msg.stats.warm;
+			struct dc_packet hint = { .magic = DC_MS_MAGIC, .version = DC_MS_VERSION, .offset = off,
+				.key = key, .backend = mode, .op = DC_WARM, .warm_deadline_ns = gen == 1 ? 1 : UINT64_MAX };
+			assert(idle->warm_generation == (gen <= 4 ? gen - 1 : 0));
+			if (gen == 2)
+				assert(!idle->warm_bytes && idle->warm_status == DC_WARM_EXPIRED);
+			if (getenv("FG_TEST_FAIL_POPULATE")) {
+				if (gen == 3)
+					assert(idle->warm_status == DC_WARM_ERROR && idle->warm_errno == ENOMEM &&
+					       !idle->warm_bytes);
+				if (gen == 4)
+					assert(idle->warm_status == DC_WARM_DISABLED && !idle->warm_bytes);
+			} else {
+				if (gen == 3)
+					assert(idle->warm_bytes == 13 * P && idle->warm_status == DC_WARM_DONE);
+				if (gen == 4)
+					assert(idle->warm_status == DC_WARM_FINISHED && !idle->warm_bytes);
+			}
+			if (gen <= 3) {
+				/* Late key ignored, then exactly one hint for this key. */
+				hint.key.epoch--;
+				assert(send(pair[0], &hint, sizeof(hint), 0) == sizeof(hint));
+				hint.key.epoch++;
+				assert(send(pair[0], &hint, sizeof(hint), 0) == sizeof(hint));
+				usleep(10000);
+				hint.warm_deadline_ns = UINT64_MAX;
+				assert(send(pair[0], &hint, sizeof(hint), 0) == sizeof(hint));
+			}
+		}
 		assert(!msg.stats.compare_takeovers && (mode == DC_DSA || !msg.stats.compare_wd));
 		fprintf(stderr, "gen=%u pages=%lu patch=%lu extra=%lu wd=%lu split=%lu batch=%lu nobof=%lu retry=%lu\n",
 			gen, msg.stats.fg_eligible, msg.stats.fg_patch, msg.stats.fg_extra_bytes, msg.stats.compare_wd,

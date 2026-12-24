@@ -1,5 +1,6 @@
 /* Volatile full page image for sequential Shared Buffer dumps. */
 #include <dirent.h>
+#include <poll.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -18,6 +19,10 @@
 
 #include "dsa-inmem.h"
 #include "dsa-compare.h"
+
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
 
 #define INDEX_MAGIC 0x44434d454d000001ULL
 #define PAGE_MASK_4K 4095ULL
@@ -269,6 +274,10 @@ struct dc_store {
 	struct move *moves;
 	size_t move_cap, nr_moves;
 	bool resident, remap, first_pwrite;
+	/* Never retain an address in an old mapping across APPLY. */
+	uint64_t warm_type, warm_id, warm_addr;
+	int warm_error;
+	bool warmed;
 };
 
 static uint64_t clock_ns(void)
@@ -498,6 +507,69 @@ static struct backing *file_for(const struct view *v, const struct dc_extent *e)
 			hi = mid;
 	}
 	return lo < v->nr_files && same_vma(v->extents + v->files[lo].first, e) ? v->files + lo : NULL;
+}
+
+/* Idle service only. Resume on the latest view, skipping deleted ranges,
+ * holes, other image types and mappings without resident pages. */
+void dc_warm_parent(struct dc_store *store, unsigned int private_type, int control, struct dc_warm_stats *s)
+{
+	const struct view *v = &store->active;
+	struct pollfd fd = { .fd = control, .events = POLLIN };
+	uint64_t i;
+
+	if (store->warm_error || store->warmed) {
+		s->warm_status = store->warm_error ? DC_WARM_DISABLED : DC_WARM_FINISHED;
+		s->warm_errno = store->warm_error;
+		return;
+	}
+	for (i = 0; i < v->h.nr; ++i) {
+		const struct dc_extent *e = &v->extents[i];
+		const struct backing *b;
+		uint64_t addr = e->start;
+
+		if (e->type != private_type || e->id < store->warm_id)
+			continue;
+		if (store->warm_type == private_type && e->id == store->warm_id && addr < store->warm_addr)
+			addr = store->warm_addr;
+		if (addr >= e->end)
+			continue;
+		b = file_for(v, e);
+		if (!b || !b->map)
+			continue;
+		if (b->fd < 0 || e->base > e->start || e->end > e->limit || e->offset != e->start - e->base ||
+		    ((addr | e->base | e->end | (uintptr_t)b->map) & PAGE_MASK_4K) || e->end - e->base > b->len) {
+			errno = ESTALE;
+			goto error;
+		}
+		while (addr < e->end) {
+			uint64_t len = e->end - addr;
+
+			if (clock_ns() >= s->warm_deadline_ns) {
+				s->warm_status = DC_WARM_DEADLINE;
+				return;
+			}
+			if (poll(&fd, 1, 0) != 0) {
+				s->warm_status = DC_WARM_INTERRUPTED;
+				return;
+			}
+			if (len > (2U << 20))
+				len = 2U << 20;
+			if (madvise(b->map + (addr - e->base), len, MADV_POPULATE_READ))
+				goto error;
+			s->warm_blocks++;
+			s->warm_bytes += len;
+			addr += len;
+			store->warm_type = e->type;
+			store->warm_id = e->id;
+			store->warm_addr = addr;
+		}
+	}
+	store->warmed = true;
+	s->warm_status = DC_WARM_DONE;
+	return;
+error:
+	store->warm_error = s->warm_errno = errno;
+	s->warm_status = DC_WARM_ERROR;
 }
 
 /* Both indexes are sorted. Advance through the active snapshot without

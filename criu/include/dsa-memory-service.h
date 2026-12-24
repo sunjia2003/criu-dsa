@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define DC_MS_VERSION 27U
+#define DC_MS_VERSION 28U
 #define DC_MS_MAGIC 0x4350444dU
 #define DC_MS_END ((4ULL << 30) - (8ULL << 20) - 4096)
 #define DC_MS_ENV "CRIU_DSA_FG_META_REGION_BYTES"
@@ -41,7 +41,32 @@ static inline uint64_t dc_ms_id(const char *s)
 }
 
 enum dc_layout { DC_MEM_OFF, DC_MEM_SPARSE, DC_MEM_PACKED };
-enum dc_message { DC_STARTED = 1, DC_APPLY, DC_DONE, DC_COMPARE, DC_COMPARED };
+enum dc_message { DC_STARTED = 1, DC_APPLY, DC_DONE, DC_COMPARE, DC_COMPARED, DC_WARM };
+#define DC_WARM_ENV "CRIU_DSA_PARENT_PREFAULT"
+
+static inline int dc_warm_enabled(void)
+{
+	const char *v = getenv(DC_WARM_ENV);
+
+	if (!v || !strcmp(v, "0"))
+		return 0;
+	return !strcmp(v, "1") ? 1 : -1;
+}
+
+enum dc_warm_status {
+	DC_WARM_NONE, DC_WARM_DONE, DC_WARM_DEADLINE, DC_WARM_INTERRUPTED,
+	DC_WARM_ERROR, DC_WARM_FINISHED, DC_WARM_DISABLED, DC_WARM_EXPIRED
+};
+
+#define DC_WARM_FIELDS(X) \
+	X(warm_generation) X(warm_epoch) X(warm_deadline_ns) X(warm_start_ns) X(warm_end_ns) \
+	X(warm_bytes) X(warm_blocks) X(warm_cpu_ns) X(warm_status) X(warm_errno)
+
+struct dc_warm_stats {
+#define DC_WARM_FIELD(name) uint64_t name;
+	DC_WARM_FIELDS(DC_WARM_FIELD)
+#undef DC_WARM_FIELD
+};
 #define DC_MS_DESCRIBED 0x434d5031U
 #define DC_FG_ENV "CRIU_DSA_FG_COMPARE_BACKEND"
 #define DC_FG_FD "CRIU_DSA_COMPARE_FD"
@@ -157,7 +182,7 @@ static inline int dc_meta_valid(const struct dc_meta *h, uint64_t off)
 	X(fg_hist1) X(fg_hist2) X(fg_hist3) X(fg_hist4) X(fg_hist5) X(fg_hist6) X(fg_hist7) X(fg_hist8) \
 	X(compare_wqs) X(compare_batch) X(compare_window) X(compare_span_pages) X(compare_wd) X(compare_batches) \
 	X(compare_single) X(compare_enqueued) X(compare_busy) X(compare_nobof) X(compare_retries) X(compare_failed) \
-	X(compare_takeovers) X(compare_workers)
+	X(compare_takeovers) X(compare_workers) X(compare_raw_faults) X(compare_parent_faults) X(compare_unissued)
 
 /* Keep the DONE record and its single per-checkpoint JSON event in sync. */
 #define DC_MS_FIELDS(X) \
@@ -187,6 +212,7 @@ static inline int dc_meta_valid(const struct dc_meta *h, uint64_t off)
 struct dc_ms_stats {
 #define DC_FIELD(name) uint64_t name;
 	DC_MS_FIELDS(DC_FIELD)
+	struct dc_warm_stats warm;
 #undef DC_FIELD
 };
 
@@ -194,6 +220,7 @@ struct dc_packet {
 	uint32_t magic, version, op, error;
 	struct dc_key key;
 	uint64_t offset, backend, results_offset, results_count;
+	uint64_t warm_deadline_ns, warm_enabled;
 	struct dc_ms_stats stats;
 };
 

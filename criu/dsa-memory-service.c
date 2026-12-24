@@ -138,6 +138,36 @@ static int apply(struct dc_memory *m, struct dc_store *store, const unsigned cha
 	return 0;
 }
 
+/* No lease or arena is needed between generations. A queued packet
+ * interrupts the walk without consuming the next request. */
+static void idle_warm(struct dc_store *store, int control, const struct dc_packet *p, struct dc_warm_stats *s)
+{
+	struct timespec a, b;
+
+	s->warm_generation = p->key.generation;
+	s->warm_epoch = p->key.epoch;
+	s->warm_deadline_ns = p->warm_deadline_ns;
+	if (now_ns() >= s->warm_deadline_ns) {
+		s->warm_status = DC_WARM_EXPIRED;
+		return;
+	}
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &a);
+	s->warm_start_ns = now_ns();
+	dc_warm_parent(store, CR_FD_PAGEMAP, control, s);
+	s->warm_end_ns = now_ns();
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &b);
+	s->warm_cpu_ns = (b.tv_sec - a.tv_sec) * 1000000000ULL + b.tv_nsec - a.tv_nsec;
+}
+
+static void log_idle(const char *label, struct dc_warm_stats idle)
+{
+#define IDLE_FMT(k) " " #k "=%llu"
+#define IDLE_VAL(k) , (unsigned long long)idle.k
+	fprintf(stderr, "%s pid=%d" DC_WARM_FIELDS(IDLE_FMT) "\n", label, getpid() DC_WARM_FIELDS(IDLE_VAL));
+#undef IDLE_FMT
+#undef IDLE_VAL
+}
+
 int dc_service_main(void)
 {
 	int fd = env_fd("CRIU_DSA_ARENA_FD"), control = env_fd("CRIU_DSA_MEMORY_SERVICE_CONTROL_FD");
@@ -148,7 +178,8 @@ int dc_service_main(void)
 	struct dc_identity identity = {};
 	struct stat st;
 	unsigned char *arena;
-	int mode = dc_backend_id();
+	int mode = dc_backend_id(), warm = dc_warm_enabled();
+	struct dc_warm_stats idle = {};
 	struct dc_fg fg = {};
 	struct dc_meta pending = {};
 	struct dc_ms_stats compared = {};
@@ -156,7 +187,7 @@ int dc_service_main(void)
 	struct dc_store *store;
 	int ret = -1;
 
-	if (mode < 0 || (mode && (!layout || strcmp(layout, "sparse") || dc_fg_conflict() ||
+	if (warm < 0 || (warm && mode != DC_DSA) || mode < 0 || (mode && (!layout || strcmp(layout, "sparse") || dc_fg_conflict() ||
 				    (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDWR)) ||
 	    fd < 0 || control < 0 || !off || !last.task || !last.arena || fstat(fd, &st) ||
 	    st.st_size != (4LL << 30) || !S_ISREG(st.st_mode) || dc_memory_open(&m, layout, dir) || !m.layout)
@@ -169,6 +200,7 @@ int dc_service_main(void)
 	}
 	arena = mmap(NULL, st.st_size, PROT_READ | (mode ? PROT_WRITE : 0), MAP_SHARED, fd, 0);
 	p.backend = mode;
+	p.warm_enabled = warm;
 	if (arena == MAP_FAILED || (mode && dc_fg_open(&fg, mode))) {
 		fprintf(stderr, "Cannot start resident Compare backend %s\n", dc_backend_name(mode));
 		goto out;
@@ -189,7 +221,25 @@ int dc_service_main(void)
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n != sizeof(p) || p.magic != DC_MS_MAGIC || p.version != DC_MS_VERSION ||
-		    (p.op != DC_APPLY && p.op != DC_COMPARE) || p.backend != (unsigned int)mode || p.offset != off || p.key.task != last.task || p.key.arena != last.arena ||
+		    p.backend != (unsigned int)mode || p.offset != off)
+			break;
+		if (p.op == DC_WARM) {
+			if (warm && last.generation && !pending.magic && !idle.warm_generation &&
+			    !memcmp(&p.key, &last, sizeof(last))) {
+				if (p.warm_deadline_ns)
+					idle_warm(store, control, &p, &idle);
+				else {
+					idle.warm_generation = last.generation;
+					idle.warm_epoch = last.epoch;
+					idle.warm_status = DC_WARM_INTERRUPTED;
+				}
+				/* CDP can terminate the service on the next capture failure. */
+				if (getenv("CDP_CHECKPOINT_EVENTS"))
+					log_idle("DSA_WARM_IDLE", idle);
+			}
+			continue;
+		}
+		if ((p.op != DC_APPLY && p.op != DC_COMPARE) || p.key.task != last.task || p.key.arena != last.arena ||
 		    (last.generation && p.key.generation != last.generation + 1) || p.key.epoch == last.epoch)
 			break;
 		if (p.op == DC_COMPARE) {
@@ -222,6 +272,7 @@ int dc_service_main(void)
 		      h->compare_return_ns > h->inventory_ns)))
 			break;
 		*s = compared;
+		s->warm = idle;
 		pending.magic = 0;
 		compared = (struct dc_ms_stats){};
 		s->update_begin_ns = now_ns();
@@ -272,9 +323,11 @@ int dc_service_main(void)
 		s->update_end_ns = now_ns();
 		if (send(control, &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p) || p.error)
 			break;
-
+		idle = (struct dc_warm_stats){};
 	}
 out:
+	if (idle.warm_generation)
+		log_idle("DSA_WARM_UNPAIRED", idle);
 	dc_fg_close(&fg);
 	dc_store_destroy(store);
 	if (arena != MAP_FAILED)
