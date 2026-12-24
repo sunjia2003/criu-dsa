@@ -9,6 +9,7 @@ struct dc_span {
 	const unsigned char *raw, *parent;
 	struct dc_fg_page *pages;
 	uint32_t length, cursor;
+	uint32_t attempts, fault_mask;
 };
 
 struct dc_fg {
@@ -18,6 +19,8 @@ struct dc_fg {
 	struct dc_device *device;
 };
 
+struct dc_config;
+int dc_discover(struct dc_config *cfg, unsigned long required);
 struct dc_store;
 int dc_fg_open(struct dc_fg *fg, unsigned int backend);
 void dc_fg_close(struct dc_fg *fg);

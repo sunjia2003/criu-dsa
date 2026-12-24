@@ -15,6 +15,10 @@ def build(log, target):
                    if ' -c ' in line and line.endswith('criu/dsa-copy.c -o criu/dsa-copy.o'))
     flags = shlex.split(command)[:-3]
     flags.remove('-c')
+    scheduler = target.parent / 'scheduler'
+    subprocess.run([*flags, '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
+                    'test/others/dsa-copy/fg-schedule.c', '-o', scheduler], cwd=ROOT, check=True)
+    subprocess.run([scheduler], check=True)
     subprocess.run([*flags, '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',
                     'test/others/dsa-copy/fg.c', 'criu/dsa-inmem.c', '-o', target], cwd=ROOT, check=True)
 

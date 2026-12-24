@@ -225,7 +225,7 @@ static int attribute(const char *wq, const char *key, char *buf)
 	return 0;
 }
 
-static int discover(struct dc_config *cfg)
+int dc_discover(struct dc_config *cfg, unsigned long required)
 {
 	struct dc_queue queues[DC_MAX_WQS];
 	unsigned int a, b, c, d, i, j;
@@ -266,7 +266,7 @@ static int discover(struct dc_config *cfg)
 			continue;
 		ops = strtoul(strrchr(buf, ',') ? strrchr(buf, ',') + 1 : buf, NULL, 16);
 		/* The two runs must use exactly the same eligible WQs. */
-		if ((ops & 0xa) != 0xa)
+		if ((ops & required) != required)
 			continue;
 		if (cfg->nr_wq == DC_MAX_WQS) {
 			closedir(dir);
@@ -281,7 +281,7 @@ static int discover(struct dc_config *cfg)
 	}
 	closedir(dir);
 	if (!cfg->nr_wq) {
-		pr_err("No enabled shared user DSA WQ with Memory Move and Batch\n");
+		pr_err("No enabled shared user DSA WQ for mask %#lx\n", required);
 		return -1;
 	}
 	for (i = 0; i < cfg->nr_wq; i++)
@@ -293,7 +293,8 @@ static int discover(struct dc_config *cfg)
 		if (snprintf(cfg->paths[i], sizeof(cfg->paths[i]), "/dev/dsa/wq%u.%u", queues[i].dev, queues[i].q) >=
 		    sizeof(cfg->paths[i]))
 			return -1;
-		pr_info("DSA_COPY_WQ index=%u path=%s\n", i, cfg->paths[i]);
+		if (required == 0xa)
+			pr_info("DSA_COPY_WQ index=%u path=%s\n", i, cfg->paths[i]);
 	}
 	return 0;
 }
@@ -614,7 +615,7 @@ int dc_begin(pid_t pid)
 			pr_perror("Cannot open CRIU_DSA_INMEM store (off, sparse or packed)");
 			return -1;
 		}
-		if (!dc.cpu && discover(&dc.cfg))
+		if (!dc.cpu && dc_discover(&dc.cfg, 0xa))
 			return -1;
 		if (prepare_arena()) {
 			pr_perror("DSA-Copy arena setup failed");

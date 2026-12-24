@@ -169,8 +169,10 @@ int dc_service_main(void)
 	}
 	arena = mmap(NULL, st.st_size, PROT_READ | (mode ? PROT_WRITE : 0), MAP_SHARED, fd, 0);
 	p.backend = mode;
-	if (arena == MAP_FAILED || (mode && dc_fg_open(&fg, mode)))
+	if (arena == MAP_FAILED || (mode && dc_fg_open(&fg, mode))) {
+		fprintf(stderr, "Cannot start resident Compare backend %s\n", dc_backend_name(mode));
 		goto out;
+	}
 	p.offset = off;
 	if (send(control, &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p))
 		goto out;
