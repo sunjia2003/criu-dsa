@@ -33,7 +33,8 @@ if __name__ == '__main__':
             for strategy in ['mremap', 'rebuild']:
                 faults = ['']
                 if backend == 'scalar64' and strategy == 'mremap':
-                    faults += ['epoch', 'version', 'capacity', 'parent', 'overlap', 'dead', 'duplicate']
+                    faults += ['epoch', 'version', 'capacity', 'parent', 'overlap', 'dead', 'duplicate',
+                               'badfd', 'timeout', 'write', 'sync']
                 for fault in faults:
                     with TemporaryDirectory(dir='/dev/shm') as store, TemporaryDirectory(dir=tmp) as disk:
                         env = dict(os.environ, CRIU_DSA_FG_COMPARE_BACKEND=backend, CRIU_DSA_RESIZE=strategy)

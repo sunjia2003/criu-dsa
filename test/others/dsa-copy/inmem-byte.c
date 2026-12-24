@@ -15,6 +15,14 @@ void *__wrap_mremap(void *p, size_t old, size_t len, int flags, ...)
 		errno = ENOMEM;
 		return MAP_FAILED;
 	}
+	if (len > old) {
+		/* Reserve only our own destination, so the test forces a move
+		 * without replacing an unrelated mapping. Shrinks stay in place. */
+		void *target = mmap(NULL, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+		assert(target != MAP_FAILED && target != p);
+		return __real_mremap(p, old, len, flags | MREMAP_FIXED, target);
+	}
 	return __real_mremap(p, old, len, flags);
 }
 
@@ -123,8 +131,10 @@ int main(int argc, char **argv)
 	s = generation(store, &m, 3, "-DE", "CDE", 0);
 	assert(s.grow_count == 1 && s.grow_bytes == PAGE && s.prefix_write_bytes == PAGE && s.tail_write_bytes == PAGE);
 	assert(s.remap_attempts == store->remap && s.rebuild_count == !store->remap);
+	assert(s.remap_moved == store->remap);
 	s = generation(store, &m, 4, "F-", "FD", 0);
 	assert(s.shrink_count == 1 && s.shrink_bytes == PAGE && s.prefix_write_bytes == PAGE);
+	assert(s.remap_same == store->remap);
 	fail_remap = store->remap;
 	s = generation(store, &m, 5, "--G", "FDG", 0);
 	assert(!fail_remap && s.remap_fallback == store->remap && s.rebuild_count == 1 && s.resize_count == 1);
@@ -139,7 +149,7 @@ int main(int argc, char **argv)
 	assert(m.layout != DC_MEM_SPARSE || (s.open_count == 1 && !s.remap_attempts && m.moved == 3 * PAGE));
 	memset(arena, 99, sizeof(arena));
 	s = (struct dc_ms_stats){};
-	assert(!apply_ranges(&store->active, arena, &range, 1, &s));
+	assert(!apply_ranges(&store->active, arena, &range, 1, &s, &m));
 	assert(s.copy_calls == 1 && s.update_bytes == 64);
 	for (i = 0; i < PAGE; i++)
 		assert(store->active.files[0].map[i] == (i >= 128 && i < 192 ? 99 : 'F'));

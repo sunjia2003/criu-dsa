@@ -2,8 +2,39 @@
  * Exercise the actual control socket, writer, pagemap reader and tmpfs store. */
 #include <assert.h>
 #include <sys/wait.h>
+/* Inject only in the host test process; no production timeout overrides. */
+#include <errno.h>
+#include <poll.h>
+#include <unistd.h>
+static int expire, sync_error, write_error;
+static ssize_t test_write(int fd, const void *buf, size_t len)
+{
+	if (write_error) {
+		errno = ENOSPC;
+		return -1;
+	}
+	return write(fd, buf, len);
+}
+static int test_poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+	return expire ? 0 : poll(fds, count, timeout);
+}
+static int test_sync(int fd)
+{
+	if (sync_error) {
+		errno = EIO;
+		return -1;
+	}
+	return fsync(fd);
+}
+#define write test_write
+#define fsync test_sync
+#define poll test_poll
 #define inherited_fd inherited_arena_fd
 #include "criu/dsa-copy.c"
+#undef poll
+#undef fsync
+#undef write
 #undef inherited_fd
 #include "criu/pagemap.c"
 
@@ -16,7 +47,8 @@ void print_on_level(unsigned level, const char *fmt, ...)
 {
 	va_list args;
 	va_start(args, fmt);
-	vfprintf(stderr, fmt, args);
+	if (level <= 2)
+		vfprintf(stderr, fmt, args);
 	va_end(args);
 }
 
@@ -37,6 +69,17 @@ static int parent_read(struct page_read *pr, unsigned long va, unsigned long nr,
 	memcpy(buf, previous[va / P], nr * P);
 	pr->cvaddr += nr * P;
 	return 1;
+}
+
+static void reject_stream(struct page_read pr)
+{
+	pr.fg_index = NULL;
+	pr.fg_data = NULL;
+	assert(open_fg_sidecar_at(directory, &pr));
+	if (pr.fg_data)
+		assert(!munmap((void *)pr.fg_data, pr.fg_bytes));
+	if (pr.fg_index)
+		assert(!munmap((void *)pr.fg_index, pr.fg_nr * sizeof(struct fg_index)));
 }
 
 static void roundtrip(struct dc_meta *h, int n, int gen, const struct dc_fg_page *results)
@@ -75,6 +118,42 @@ static void roundtrip(struct dc_meta *h, int n, int gen, const struct dc_fg_page
 	corrupt.address--;
 	corrupt.magic++;
 	assert(fg_record(&pr, &corrupt, 0, NULL));
+	if (gen == 2) {
+		struct page_read bad = pr;
+		struct fg_fragment frag[DC_PATCH_MAX];
+		unsigned char scratch[2048];
+
+		/* A bit-3 image with old sidecars must never be read as aligned data. */
+		bad.fg_nr = 0;
+		pe.flags = PE_PRESENT | PE_PAYLOAD_ALIGNED;
+		reject_stream(bad);
+		pe.flags = PE_PRESENT | PE_DSA_FG;
+		bad.parent = NULL;
+		assert(fg_record(&bad, &pr.fg_index[0], 0, NULL));
+		assert(fg_record(&bad, &pr.fg_index[1], P, NULL));
+		corrupt = pr.fg_index[8];
+		assert(corrupt.count == DC_PATCH_MAX && corrupt.bytes <= sizeof(scratch));
+		memcpy(scratch, pr.fg_data + corrupt.offset, corrupt.bytes);
+		bad = pr;
+		bad.fg_data = scratch;
+		bad.fg_bytes = corrupt.bytes;
+		corrupt.offset = 0;
+		assert(!fg_record(&bad, &corrupt, 8 * P, NULL));
+		memcpy(frag, scratch, sizeof(frag));
+		frag[1].length--;
+		memcpy(scratch, frag, sizeof(frag));
+		assert(fg_record(&bad, &corrupt, 8 * P, NULL));
+		frag[1].length++;
+		frag[1].offset = frag[0].offset;
+		memcpy(scratch, frag, sizeof(frag));
+		assert(fg_record(&bad, &corrupt, 8 * P, NULL));
+		corrupt = pr.fg_index[8];
+		corrupt.count++;
+		assert(fg_record(&pr, &corrupt, 8 * P, NULL));
+		corrupt.offset = UINT64_MAX;
+		corrupt.count--;
+		assert(fg_record(&pr, &corrupt, 8 * P, NULL));
+	}
 	assert(fwrite(results, sizeof(*results), n, stdout) == (size_t)n);
 	assert(fwrite(pr.fg_index, sizeof(*pr.fg_index), n, stdout) == (size_t)n);
 	if (pr.fg_bytes) {
@@ -83,8 +162,14 @@ static void roundtrip(struct dc_meta *h, int n, int gen, const struct dc_fg_page
 	}
 	munmap((void *)pr.fg_index, n * sizeof(*pr.fg_index));
 	snprintf(filename, sizeof(filename), "pages-fg-%d.idx", gen);
+	if (gen == 2) {
+		assert(!truncate("pages-fg-2.dat", pr.fg_bytes - 1));
+		reject_stream(pr);
+		assert(!unlink("pages-fg-2.dat"));
+		reject_stream(pr);
+	}
 	assert(!truncate(filename, 23));
-	assert(open_fg_sidecar_at(directory, &pr));
+	reject_stream(pr);
 	assert(!close(pi.fd));
 }
 
@@ -168,7 +253,7 @@ int main(int argc, char **argv)
 	dc.limit = off;
 	dc.control = pair[0];
 	directory = open(".", O_DIRECTORY | O_RDONLY);
-	for (gen = 1; gen <= 6; ++gen) {
+	for (gen = 1; gen <= 8; ++gen) {
 		int n = gen == 1 ? 11 : gen == 3 ? 13 : 12;
 		int cut = gen == 4 ? 6 : n;
 		struct dc_memory m = { .layout = DC_MEM_SPARSE };
@@ -177,23 +262,33 @@ int main(int argc, char **argv)
 		struct dc_key key = { dc_ms_id("task"), dc_ms_id("test"), gen, gen + 10 };
 
 		prepare(gen);
+		if (gen == 6)
+			memset(raw[4], 0, P); /* punch; no coverage in generation 6 */
+		if (gen == 7)
+			memset(raw[4], 0xa5, P); /* same address reused after the hole */
 		memcpy(a + DC_DATA_OFFSET, raw, n * P);
 		memcpy(a + DC_DATA_OFFSET + n * P, raw[13], P);
 		memcpy(a + DC_DATA_OFFSET + (n + 1) * P, raw[14], P);
 		*h = (struct dc_meta){ .version = DC_MS_VERSION, .key = key, .layout = DC_MEM_SPARSE,
-			.incremental = gen > 1, .parent_generation = gen - 1, .parent = id, .backend = mode,
+			.incremental = gen > 1 && gen != 8, .parent_generation = gen == 8 ? 0 : gen - 1,
+			.parent = gen == 8 ? (struct dc_identity){} : id, .backend = mode,
 			.private_bytes = empty ? 0 : (n + 1) * P, .magic = DC_MS_DESCRIBED };
 		for (j = 0; j < n + 2; j++) {
 			int i = j < n ? j : 0, base = i < cut ? 0 : cut;
 			int lim = j >= n ? 1 : i < cut ? cut : n;
 			struct dc_extent e = { .type = j == n + 1 ? CR_FD_SHMEM_PAGEMAP : CR_FD_PAGEMAP,
 				.id = j == n ? 12 : 11, .base = base * P, .limit = lim * P, .start = i * P, .end = (i + 1) * P };
+			if (empty && j == 4)
+				continue;
 			assert(!dc_memory_add(&m, e, empty ? NULL : a + DC_DATA_OFFSET + j * P));
 		}
 		assert(!dc_stage(&m, a, off, empty ? 0 : (n + 2) * P, NULL));
 		free(m.runs);
 		dc.meta = h;
-		if (gen > 1 && !empty) {
+		if (h->incremental && !empty) {
+			expire = !strcmp(fault, "timeout");
+			if (!strcmp(fault, "badfd"))
+				dc.control = fd;
 			h->results_offset = (off + h->meta_bytes + 63) & ~63ULL;
 			h->results_count = n + 2;
 			result = (void *)(a + h->results_offset);
@@ -212,15 +307,37 @@ int main(int argc, char **argv)
 				assert(*fault);
 				break;
 			}
+			if (!strcmp(fault, "sync") || !strcmp(fault, "write")) {
+				struct cr_img pi = { .fd = open("empty", O_CREAT | O_RDWR, 0600) };
+				struct page_xfer x = { .pi = &pi, .pages_id = 42, .pi_use_direct = true };
+				struct dc_range r = { .flags = PE_PRESENT, .length = n * P };
+				struct dc_image im = { .offset = DC_DATA_OFFSET, .length = n * P, .ranges = &r, .nr = 1 };
+
+				sync_error = !strcmp(fault, "sync");
+				write_error = !sync_error;
+				assert(write_fg_data(&im, &x));
+				assert(access("pages-fg-42.dat", F_OK) && access("pages-fg-42.idx", F_OK));
+				close(pi.fd);
+				break;
+			}
 			if (!strcmp(fault, "duplicate")) {
 				assert(compare_capture());
 				break;
 			}
 			assert(result[n + 1].kind == DC_FG_RAW);
+			if (gen == 7)
+				assert(result[4].kind == DC_FG_FULL && result[4].count == 0);
 			if (gen == 2) {
+				static const int expected[] = { 0, 63, 64, 127, 128, 4095, 4090 };
+
+				for (j = 1; j <= 7; ++j)
+					assert(result[j].count == 1 && result[j].offsets[0] == expected[j - 1]);
 				assert(result[0].kind == DC_FG_PARENT && result[8].count == 8);
+				for (j = 0; j < 8; ++j)
+					assert(result[8].offsets[j] == j * 128);
 				assert(result[9].kind == DC_FG_FULL && !result[9].count && result[10].count == 1);
 				assert(result[11].kind == DC_FG_FULL && !result[11].count);
+				assert(result[12].kind == DC_FG_PARENT);
 			}
 			roundtrip(h, n, gen, result);
 		}
@@ -246,13 +363,21 @@ int main(int argc, char **argv)
 			msg.stats.fg_splits, msg.stats.compare_batches, msg.stats.compare_nobof, msg.stats.compare_retries);
 		if (gen == 4)
 			assert(msg.stats.fg_extra_bytes);
+		if (gen == 6)
+			assert(msg.stats.hole_bytes && !msg.stats.present_bytes);
+		if (gen == 8)
+			assert(!msg.stats.compare_begin_ns && msg.stats.update_bytes == msg.stats.present_bytes);
 		check_file(argv[2], CR_FD_PAGEMAP, 11, 0, cut, 0);
 		if (cut < n)
 			check_file(argv[2], CR_FD_PAGEMAP, 11, cut, n, cut);
 		check_file(argv[2], CR_FD_PAGEMAP, 12, 0, 1, 13);
 		check_file(argv[2], CR_FD_SHMEM_PAGEMAP, 11, 0, 1, 14);
 	}
-	assert((gen == 7) == !*fault);
+	assert((gen == 9) == !*fault);
+	if (gen == 2) {
+		memcpy(raw, previous, sizeof(raw));
+		check_file(argv[2], CR_FD_PAGEMAP, 11, 0, 11, 0);
+	}
 	close(pair[0]);
 	assert(waitpid(child, &status, 0) == child);
 	assert(*fault || !status);
