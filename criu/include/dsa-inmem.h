@@ -15,6 +15,8 @@ struct dc_memory {
 	enum dc_layout layout;
 	int dir;
 	struct dc_run *runs;
+	const struct dc_fg_page *results;
+	uint64_t raw, result_count;
 	size_t nr, cap;
 	uint64_t total, present, inherited, moved, inserted, removed;
 };
@@ -26,7 +28,8 @@ void dc_memory_close(struct dc_memory *m);
 
 #define DC_POST_FIELDS(X) \
 	X(walk_end_ns) X(sort_begin_ns) X(sort_end_ns) X(coverage_end_ns) X(ranges_end_ns) \
-	X(runs_before_sort) X(images_begin_ns) X(images_end_ns) X(sync_end_ns) X(image_ns) X(page_write_ns) X(page_sync_ns) X(page_bytes)
+	X(runs_before_sort) X(images_begin_ns) X(images_end_ns) X(sync_end_ns) X(image_ns) X(page_write_ns) X(page_sync_ns) X(page_bytes) \
+	DC_DISK_FIELDS(X)
 struct dc_post_stats {
 #define DC_FIELD(name) uint64_t name;
 	DC_POST_FIELDS(DC_FIELD)

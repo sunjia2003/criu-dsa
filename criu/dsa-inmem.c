@@ -17,6 +17,7 @@
 #include <time.h>
 
 #include "dsa-inmem.h"
+#include "dsa-compare.h"
 
 #define INDEX_MAGIC 0x44434d454d000001ULL
 #define PAGE_MASK_4K 4095ULL
@@ -258,7 +259,7 @@ struct move {
 struct backing {
 	int fd;
 	unsigned char *map;
-	uint64_t len, old_len;
+	uint64_t len, old_len, preserved;
 	enum { NEW_FILE, STABLE, REMAPPED, REBUILT } path;
 	size_t first;
 };
@@ -499,6 +500,97 @@ static struct backing *file_for(const struct view *v, const struct dc_extent *e)
 	return lo < v->nr_files && same_vma(v->extents + v->files[lo].first, e) ? v->files + lo : NULL;
 }
 
+/* Both indexes are sorted. Advance through the active snapshot without
+ * changing a single file, mapping, or extent. A gap is not a zero page. */
+int dc_fg_prepare(struct dc_store *store, struct dc_fg *fg, const struct dc_meta *h, const unsigned char *arena,
+		  struct dc_fg_page *pages, uint64_t raw, unsigned int private_type, struct dc_ms_stats *s)
+{
+	const struct view *old = &store->active;
+	const struct dc_extent *cov = (const void *)(h + 1);
+	size_t i, k = 0, f = 0;
+	uint64_t seen = 0;
+
+	if (old->h.magic != INDEX_MAGIC || old->h.layout != DC_MEM_SPARSE ||
+	    memcmp(&old->h.identity, &h->parent, sizeof(h->parent)) || !fg->span_pages ||
+	    h->results_count != h->present_bytes / 4096 || !h->results_count ||
+	    reserve((void **)&fg->spans, &fg->capacity, h->results_count, sizeof(*fg->spans)))
+		return invalid(ESTALE);
+	fg->nr = 0;
+	memset(pages, 0, h->results_count * sizeof(*pages));
+	for (i = 0; i < h->coverage_count; ++i) {
+		const struct dc_extent *e = &cov[i];
+		uint64_t addr = e->start;
+
+		if (!valid(i ? e - 1 : NULL, e))
+			return invalid(EINVAL);
+		while (addr < e->end) {
+			const struct dc_extent *p;
+			const unsigned char *parent = NULL;
+			uint64_t end = e->end, n, j, slot, source;
+
+			while (k < old->h.nr && (image_cmp(old->extents + k, e) < 0 ||
+			       (!image_cmp(old->extents + k, e) && old->extents[k].end <= addr)))
+				++k;
+			p = k < old->h.nr ? &old->extents[k] : NULL;
+			if (p && !image_cmp(p, e)) {
+				if (p->start > addr) {
+					if (end > p->start)
+						end = p->start;
+				} else {
+					const struct backing *b;
+
+					if (end > p->end)
+						end = p->end;
+					while (f + 1 < old->nr_files && old->files[f + 1].first <= k)
+						++f;
+					if (f >= old->nr_files)
+						return invalid(ESTALE);
+					b = &old->files[f];
+					if (b->fd < 0 || !b->map || b->first > k || !same_vma(old->extents + b->first, p) ||
+					    p->offset != p->start - p->base || end - p->base > b->len)
+						return invalid(ESTALE);
+					parent = b->map + (addr - p->base);
+				}
+			}
+			if (!e->offset) {
+				if (!parent)
+					return invalid(ESTALE);
+				addr = end;
+				continue;
+			}
+			if (end - addr > fg->span_pages * 4096ULL)
+				end = addr + fg->span_pages * 4096ULL;
+			source = e->offset + (addr - e->start);
+			n = (end - addr) / 4096;
+			if (source < raw || source % 4096 || !n || (source - raw) / 4096 >= h->results_count)
+				return invalid(EINVAL);
+			slot = (source - raw) / 4096;
+			if (n > h->results_count - slot)
+				return invalid(EINVAL);
+			for (j = slot; j < slot + n; j++) {
+				if (pages[j].kind != DC_FG_EMPTY)
+					return invalid(EINVAL);
+				pages[j].kind = e->type != private_type ? DC_FG_RAW : parent ? DC_FG_PARENT : DC_FG_FULL;
+			}
+			seen += n;
+			if (e->type == private_type) {
+				if (parent) {
+					fg->spans[fg->nr++] = (struct dc_span){ .raw = arena + source, .parent = parent,
+						.pages = pages + slot, .length = end - addr };
+					s->fg_eligible += n;
+				} else {
+					s->fg_new += n;
+					s->fg_full += n;
+				}
+			}
+			addr = end;
+		}
+	}
+	s->fg_spans = fg->nr;
+	s->compare_span_pages = fg->span_pages;
+	return seen == h->results_count && (s->fg_eligible + s->fg_new) * 4096 == h->private_bytes ? 0 : invalid(EINVAL);
+}
+
 static int backing(int dir, const char *name, bool reuse, uint64_t length, struct dc_ms_stats *s)
 {
 	struct stat st;
@@ -734,6 +826,9 @@ static int sparse(struct dc_memory *m, struct dc_store *store, struct dc_ms_stat
 			s->map_ns += clock_ns() - t;
 		} else if (take_file(m->dir, b, prev, NULL, true, e->limit - e->base, s))
 			return -1;
+		/* Only the same file and byte offset can retain an old page. */
+		if (prev && (b->path == STABLE || b->path == REMAPPED))
+			b->preserved = b->old_len < b->len ? b->old_len : b->len;
 		do {
 			struct dc_run *r = &m->runs[i++];
 
@@ -951,10 +1046,50 @@ static void account_write(const struct backing *b, struct dc_ms_stats *s, uint64
 	}
 }
 
+static int apply_fg(struct backing *b, uint64_t off, const unsigned char *src, const struct dc_fg_page *p,
+		    struct dc_ms_stats *s)
+{
+	uint64_t wrote = 4096;
+	int patch = p->kind == DC_FG_RAW ? 0 : dc_fg_check_page(p);
+	unsigned int i;
+
+	if (patch < 0)
+		return invalid(EINVAL);
+	if (p->kind == DC_FG_RAW || p->kind == DC_FG_FULL || off >= b->preserved) {
+		memcpy(b->map + off, src, 4096);
+		s->copy_calls++;
+		if (p->kind == DC_FG_RAW)
+			s->fg_nonprivate_bytes += 4096;
+		else {
+			s->fg_written_full += 4096;
+			if (p->kind != DC_FG_FULL) {
+				s->fg_extra_bytes += 4096 - patch;
+				s->fg_fallback_bytes += 4096;
+			}
+		}
+	} else {
+		wrote = patch;
+		for (i = 0; i < p->count; i++) {
+			unsigned int x = p->offsets[i];
+
+			memcpy(b->map + off + x, src + x, dc_patch_len(x));
+			s->copy_calls++;
+		}
+		s->fg_written_patch += wrote;
+		if (!wrote)
+			s->fg_skipped_bytes += 4096;
+	}
+	s->fg_consumed += 4096;
+	s->memcpy_bytes += wrote;
+	s->update_bytes += wrote;
+	account_write(b, s, off, wrote);
+	return 0;
+}
+
 /* No page alignment assumption here. The caller has validated source bounds.
  * Only resident first writes can use pwrite here. */
 static int apply_ranges(struct view *v, const unsigned char *arena, const struct dc_update_range *ranges,
-			size_t nr, struct dc_ms_stats *s)
+			size_t nr, struct dc_ms_stats *s, const struct dc_memory *m)
 {
 	size_t i, k = 0, f = 0;
 
@@ -995,6 +1130,20 @@ static int apply_ranges(struct view *v, const unsigned char *arena, const struct
 				n = left;
 			if (off > b->len || n > b->len - off)
 				return invalid(EOVERFLOW);
+			if (m->results) {
+				uint64_t index = (src - arena - m->raw) / 4096, j;
+
+				if ((n | off) % 4096 || s->write_mode || index >= m->result_count ||
+				    n / 4096 > m->result_count - index)
+					return invalid(EINVAL);
+				for (j = 0; j < n; j += 4096)
+					if (apply_fg(b, off + j, src + j, &m->results[index + j / 4096], s))
+						return -1;
+				src += n;
+				pos += n;
+				left -= n;
+				continue;
+			}
 			if (s->write_mode) {
 				if (transfer_counted(b->fd, (void *)src, n, off, true, &s->pwrite_syscalls))
 					return -1;
@@ -1069,8 +1218,17 @@ static int update(struct dc_memory *m, struct dc_store *store, const struct dc_i
 	if (before && getrusage(RUSAGE_THREAD, &end))
 		return -1;
 	t = clock_ns();
-	if (store->resident && (apply_ranges(v, arena, ranges, nr, s) || s->update_bytes != m->present))
-		return -1;
+	if (store->resident) {
+		if (apply_ranges(v, arena, ranges, nr, s, m))
+			return -1;
+		if (m->results) {
+			if (s->fg_consumed != m->present ||
+			    s->update_bytes != s->fg_written_patch + s->fg_written_full + s->fg_nonprivate_bytes ||
+			    s->update_bytes != s->fg_full * 4096 + s->fg_patch_bytes + s->fg_extra_bytes + s->fg_nonprivate_bytes)
+				return invalid(EINVAL);
+		} else if (s->update_bytes != m->present)
+			return invalid(EINVAL);
+	}
 	s->copy_ns = clock_ns() - t;
 	if (before) {
 		struct rusage written;

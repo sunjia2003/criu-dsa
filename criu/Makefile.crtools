@@ -42,6 +42,7 @@ obj-y			+= lsm.o
 obj-y			+= mem.o
 obj-y			+= dsa-copy.o
 obj-y			+= dsa-inmem.o
+obj-y			+= dsa-compare.o
 obj-y			+= dsa-memory-service.o
 obj-y			+= dsa-scan.o
 obj-y			+= memfd.o

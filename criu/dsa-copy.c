@@ -15,6 +15,8 @@
 #include <time.h>
 #include <sched.h>
 #include <poll.h>
+#include <sys/socket.h>
+#include "dsa-compare.h"
 #include <unistd.h>
 
 #include "types.h"
@@ -74,7 +76,7 @@ struct dc_image {
 
 static struct {
 	pid_t pid, host;
-	int fd, state, owner, lease;
+	int fd, state, owner, lease, control, backend;
 	void *arena;
 	struct dc_config cfg;
 	struct dc_result result;
@@ -88,7 +90,7 @@ static struct {
 	struct dc_identity parent, current;
 	struct dc_image *head, *tail;
 	u32 cursor, ntasks, nr_private;
-	u64 limit, next, written, parent_bytes;
+	u64 limit, next, written, parent_bytes, encoded;
 	u64 start, last, frozen, thaw, published, native_us, ns[DC_NR_PHASES];
 	enum dc_phase phase;
 	bool invalid, incremental, fallback, staged, stats, cpu;
@@ -420,7 +422,9 @@ static bool image_name(const char *name)
 {
 	size_t n = strlen(name);
 
-	return n > 4 && !strcmp(name + n - 4, ".img");
+	return n > 4 && (!strcmp(name + n - 4, ".img") ||
+			 (!strncmp(name, "pages-fg-", 9) &&
+			  (!strcmp(name + n - 4, ".idx") || !strcmp(name + n - 4, ".dat"))));
 }
 
 static DIR *read_image_dir(int fd)
@@ -529,6 +533,13 @@ int dc_begin(pid_t pid)
 	const char *service = getenv("CRIU_DSA_MEMORY_SERVICE");
 	const char *pipeline = getenv("CRIU_DSA_PIPELINE");
 
+	int backend = dc_backend_id();
+
+	if (backend < 0 || (backend && (!service || strcmp(service, "1") || !layout || strcmp(layout, "sparse") ||
+				       dc_fg_conflict() || opts.image_io_mode != IMAGE_IO_DIRECT))) {
+		pr_err("Invalid Compare configuration (requires resident sparse, direct I/O)\n");
+		return -1;
+	}
 	if (pipeline && strcmp(pipeline, "0") && strcmp(pipeline, "1") && strcmp(pipeline, "2")) {
 		pr_err("Expected CRIU_DSA_PIPELINE=0, 1 or 2\n");
 		return -1;
@@ -560,7 +571,22 @@ int dc_begin(pid_t pid)
 			   .fd = -1,
 			   .lease = -1,
 			   .owner = -1,
-			   .state = -1 };
+			   .state = -1,
+			   .backend = backend,
+			   .control = -1 };
+	if (backend) {
+		unsigned long fd;
+		int type;
+		socklen_t len = sizeof(type);
+
+		if (read_number(DC_FG_FD, INT_MAX, &fd) || fd < 3 ||
+		    getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_SEQPACKET ||
+		    fcntl(fd, F_SETFD, FD_CLOEXEC)) {
+			pr_err("Missing resident Compare channel\n");
+			return -1;
+		}
+		dc.control = fd;
+	}
 	dc.cpu = !strcmp(mode, "cpu");
 	dc.pipeline = pipeline ? *pipeline - '0' : 0;
 	if (smaps_prefetch_configure(dc_copying) || dc_scan_configure(dc_copying))
@@ -1182,6 +1208,7 @@ static int write_page_data(int fd, void *buf, u64 length)
 			continue;
 		if (written <= 0)
 			return -1;
+		dc.post.whole_write_calls++;
 		length -= written;
 		off += written;
 		buf += written;
@@ -1200,13 +1227,180 @@ static int write_page_data(int fd, void *buf, u64 length)
 	if (dc_scan_stats.trace)
 		dc.post.page_sync_ns += dc_now() - start;
 	dc_switch(DC_FINISH);
+	dc.post.whole_bytes += off;
 	dc.written += off;
 	return 0;
+}
+
+/* A pair of bounded direct streams. Only the last block has padding;
+ * readers and generation metadata see the exact logical lengths. */
+#define FG_BUFFER (1U << 20)
+struct fg_stream {
+	int fd;
+	char name[64];
+	unsigned char *data;
+	size_t used, block;
+	u64 bytes;
+};
+
+static int fg_open(struct fg_stream *s, int dir, unsigned int id, const char *suffix)
+{
+	struct cr_statx st = {};
+	int flags;
+
+	snprintf(s->name, sizeof(s->name), "pages-fg-%u.%s", id, suffix);
+	s->fd = openat(dir, s->name, O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECT, 0600);
+	if (s->fd < 0)
+		return -1;
+	flags = fcntl(s->fd, F_GETFL);
+	if (flags < 0 || !(flags & O_DIRECT) ||
+	    syscall(SYS_statx, s->fd, "", AT_EMPTY_PATH, STATX_DIOALIGN, &st) ||
+	    !(st.stx_mask & STATX_DIOALIGN) || !st.stx_dio_mem_align || !st.stx_dio_offset_align)
+		return -1;
+	s->block = max(st.stx_dio_mem_align, st.stx_dio_offset_align);
+	if (s->block < sizeof(void *) || FG_BUFFER % s->block ||
+	    s->block % st.stx_dio_mem_align || s->block % st.stx_dio_offset_align ||
+	    posix_memalign((void **)&s->data, s->block, FG_BUFFER))
+		return -1;
+	return 0;
+}
+
+static int fg_flush(struct fg_stream *s)
+{
+	size_t n = (s->used + s->block - 1) & ~(s->block - 1), pos = 0;
+
+	memset(s->data + s->used, 0, n - s->used);
+	dc.post.fg_pad_bytes += n - s->used;
+	while (pos < n) {
+		ssize_t w = write(s->fd, s->data + pos, n - pos);
+
+		if (w < 0 && errno == EINTR)
+			continue;
+		if (w <= 0 || (size_t)w % s->block)
+			return -1;
+		dc.post.fg_write_calls++;
+		pos += w;
+	}
+	s->used = 0;
+	return 0;
+}
+
+static int fg_append(struct fg_stream *s, const void *src, size_t len)
+{
+	while (len) {
+		size_t n = len < FG_BUFFER - s->used ? len : FG_BUFFER - s->used;
+
+		memcpy(s->data + s->used, src, n);
+		s->used += n;
+		s->bytes += n;
+		src += n;
+		len -= n;
+		if (s->used == FG_BUFFER && fg_flush(s))
+			return -1;
+	}
+	return 0;
+}
+
+static int fg_finish(struct fg_stream *s)
+{
+	struct stat st;
+
+	return fg_flush(s) || ftruncate(s->fd, s->bytes) || fstat(s->fd, &st) || (u64)st.st_size != s->bytes;
+}
+
+static int fg_emit(struct fg_stream *idx, struct fg_stream *dat, const struct dc_fg_page *p, u64 addr, const void *src)
+{
+	struct fg_index rec = { .magic = FG_INDEX_MAGIC, .address = addr, .offset = dat->bytes,
+				.kind = p->kind, .count = p->count };
+	struct fg_fragment frag[DC_PATCH_MAX];
+	unsigned int i;
+	int len = dc_fg_check_page(p);
+
+	if (len < 0)
+		return -1;
+	rec.bytes = p->kind == DC_FG_FULL ? 4096 : len + p->count * sizeof(*frag);
+	if (fg_append(idx, &rec, sizeof(rec)))
+		return -1;
+	if (p->kind == DC_FG_FULL)
+		return fg_append(dat, src, 4096);
+	if (!p->count)
+		return 0;
+	for (i = 0; i < p->count; i++)
+		frag[i] = (struct fg_fragment){ p->offsets[i], dc_patch_len(p->offsets[i]) };
+	if (fg_append(dat, frag, p->count * sizeof(*frag)))
+		return -1;
+	for (i = 0; i < p->count; i++)
+		if (fg_append(dat, src + frag[i].offset, frag[i].length))
+			return -1;
+	return dat->bytes != rec.offset + rec.bytes;
+}
+
+static int write_fg_data(struct dc_image *im, struct page_xfer *xfer)
+{
+	const struct dc_fg_page *result = dc.arena + dc.meta->results_offset;
+	struct fg_stream idx = { .fd = -1 }, dat = { .fd = -1 };
+	int ret = -1, dir = get_service_fd(IMG_FD_OFF), fd = img_raw_fd(xfer->pi);
+	struct stat st;
+	u64 raw = im->offset, start;
+	u32 i;
+
+	dc_switch(DC_PAGES);
+	start = dc_now();
+	if (!xfer->pi_use_direct || fg_open(&idx, dir, xfer->pages_id, "idx") ||
+	    fg_open(&dat, dir, xfer->pages_id, "dat"))
+		goto out;
+	for (i = 0; i < im->nr; i++) {
+		const struct dc_range *r = im->ranges + i;
+		u32 pos;
+
+		if (!(r->flags & PE_PRESENT))
+			continue;
+		for (pos = 0; pos < r->length; pos += 4096, raw += 4096) {
+			u64 slot = (raw - DC_DATA_OFFSET) / 4096;
+
+			if (slot >= dc.meta->results_count ||
+			    fg_emit(&idx, &dat, &result[slot], r->address + pos, dc.arena + raw))
+				goto out;
+		}
+	}
+	if (raw - im->offset != im->length || idx.bytes != im->length / 4096 * sizeof(struct fg_index) ||
+	    fg_finish(&idx) || fg_finish(&dat) || fstat(fd, &st) || st.st_size)
+		goto out;
+	dc.post.fg_index_bytes += idx.bytes;
+	dc.post.fg_data_bytes += dat.bytes;
+	dc.post.page_bytes += idx.bytes + dat.bytes;
+	dc.post.fg_images++;
+	{
+		u64 now = dc_now();
+		dc.post.page_write_ns += now - start;
+		start = now;
+	}
+	if (fsync(idx.fd) || fsync(dat.fd) || fsync(fd))
+		goto out;
+	dc.post.page_sync_ns += dc_now() - start;
+	dc.written += im->length;
+	ret = 0;
+out:
+	if (idx.fd >= 0 && close(idx.fd))
+		ret = -1;
+	if (dat.fd >= 0 && close(dat.fd))
+		ret = -1;
+	if (ret) {
+		pr_perror("Cannot write FG sidecars for pages-%u", xfer->pages_id);
+		if (idx.fd >= 0)
+			unlinkat(dir, idx.name, 0);
+		if (dat.fd >= 0)
+			unlinkat(dir, dat.name, 0);
+	}
+	free(idx.data);
+	free(dat.data);
+	return ret;
 }
 
 static int write_image(struct dc_image *im)
 {
 	struct page_xfer xfer = {};
+	bool fine = dc.meta && dc.meta->results_count && im->type == CR_FD_PAGEMAP && im->length;
 	int ret = -1;
 	u32 i;
 	u64 bytes = 0;
@@ -1220,7 +1414,8 @@ static int write_image(struct dc_image *im)
 
 		if ((range->flags & PE_PARENT) && !xfer.parent)
 			goto out;
-		if (xfer.write_pagemap(&xfer, &iov, range->flags))
+		if (xfer.write_pagemap(&xfer, &iov, range->flags |
+					(fine && (range->flags & PE_PRESENT) ? PE_DSA_FG : 0)))
 			goto out;
 		if (range->flags & PE_PRESENT)
 			bytes += range->length;
@@ -1232,7 +1427,7 @@ static int write_image(struct dc_image *im)
 		pr_err("DSA-Copy pages length mismatch\n");
 		goto out;
 	}
-	ret = write_page_data(img_raw_fd(xfer.pi), dc.arena + im->offset, bytes);
+	ret = fine ? write_fg_data(im, &xfer) : write_page_data(img_raw_fd(xfer.pi), dc.arena + im->offset, bytes);
 out:
 	dc_switch(DC_FINISH);
 	xfer.close(&xfer);
@@ -1273,14 +1468,70 @@ static int describe_capture(void)
 	dc.meta = h;
 	*h = (struct dc_meta){ .version = DC_MS_VERSION, .key = dc.key, .layout = dc.memory.layout,
 		.frozen_ns = dc.frozen, .thaw_ns = dc.thaw, .stage_begin_ns = start };
-	for (im = dc.head; im; im = im->next)
+	h->backend = dc.backend;
+	h->incremental = dc.incremental;
+	h->parent_generation = dc.incremental ? dc.key.generation - 1 : 0;
+	h->parent = dc.parent;
+	for (im = dc.head; im; im = im->next) {
 		if (stage_memory_image(im))
 			return -1;
+		if (im->type == CR_FD_PAGEMAP)
+			h->private_bytes += im->length;
+		else if (im->type == CR_FD_SHMEM_PAGEMAP)
+			dc.post.shmem_bytes += im->length;
+		else
+			return -1;
+	}
 	if (dc_scan_stats.trace)
 		dc.post.walk_end_ns = dc_now();
 	if (dc_stage(&dc.memory, dc.arena, dc.limit, dc.result.bytes, dc_scan_stats.trace ? &dc.post : NULL))
 		return -1;
+	h->required_bytes = h->meta_bytes;
+	if (h->backend && h->incremental && h->private_bytes) {
+		h->results_offset = (dc.limit + h->meta_bytes + 63) & ~63ULL;
+		h->results_count = dc.result.bytes / 4096;
+		h->required_bytes = h->results_offset - dc.limit + h->results_count * sizeof(struct dc_fg_page);
+		if (h->required_bytes > DC_MS_END - dc.limit) {
+			pr_err("Compare arena required=%llu available=%llu\n",
+			       (unsigned long long)h->required_bytes, DC_MS_END - dc.limit);
+			return -1;
+		}
+	}
 	h->stage_end_ns = dc_now();
+	h->magic = DC_MS_DESCRIBED;
+	return dc_meta_check(h, dc.limit, DC_MS_DESCRIBED) ? 0 : -1;
+}
+
+/* The dump has the only active client of this socket until it exits. */
+static int compare_capture(void)
+{
+	struct dc_meta *h = dc.meta;
+	struct dc_packet p = { .magic = DC_MS_MAGIC, .version = DC_MS_VERSION, .op = DC_COMPARE,
+		.key = h->key, .offset = dc.limit, .backend = h->backend,
+		.results_offset = h->results_offset, .results_count = h->results_count };
+	struct pollfd sk = { .fd = dc.control, .events = POLLIN };
+	const struct dc_ms_stats *s = &p.stats;
+
+	if (!h->results_count)
+		return 0;
+	h->compare_send_ns = dc.post.compare_send_ns = dc_now();
+	if (send(dc.control, &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p) || poll(&sk, 1, 120000) != 1 ||
+	    recv(dc.control, &p, sizeof(p), MSG_TRUNC) != sizeof(p)) {
+		pr_err("Compare channel failed or timed out\n");
+		return -1;
+	}
+	h->compare_return_ns = dc.post.compare_return_ns = dc_now();
+	if (p.magic != DC_MS_MAGIC || p.version != DC_MS_VERSION || p.op != DC_COMPARED || p.error ||
+	    p.offset != dc.limit || p.backend != h->backend || memcmp(&p.key, &h->key, sizeof(p.key)) ||
+	    p.results_offset != h->results_offset || p.results_count != h->results_count ||
+	    s->compare_recv_ns < h->compare_send_ns || s->compare_begin_ns < s->compare_recv_ns ||
+	    s->compare_end_ns < s->compare_begin_ns || s->compare_ready_ns < s->compare_end_ns ||
+	    s->compare_ready_ns > h->compare_return_ns ||
+	    s->fg_parent + s->fg_patch + s->fg_full != h->private_bytes / 4096) {
+		pr_err("Invalid COMPARED response, error=%u\n", p.error);
+		return -1;
+	}
+	dc.encoded = s->fg_full * 4096 + s->fg_fragments * sizeof(struct fg_fragment) + s->fg_patch_bytes;
 	return 0;
 }
 
@@ -1292,8 +1543,12 @@ int dc_publish(void)
 	if (!dc.thaw || dc.thaw < dc.frozen || !dc.frozen || dc.invalid ||
 	    (dc_copying && dc.next - DC_DATA_OFFSET != dc.result.bytes))
 		goto fail;
-	if (dc.resident && describe_capture())
+	if (dc.resident && (describe_capture() || (dc.backend && compare_capture())))
 		goto fail;
+	if (dc.control >= 0) {
+		close(dc.control);
+		dc.control = -1;
+	}
 	if (dc_scan_stats.trace)
 		dc.post.images_begin_ns = dc_now();
 	for (im = dc.head; im; im = im->next) {
@@ -1310,7 +1565,7 @@ int dc_publish(void)
 	dc_switch(DC_METADATA);
 	write_stats(DUMP_STATS);
 	dc_switch(DC_FINISH);
-	if (!dc.stats || dc.written != dc.result.bytes || bfd_flush_images() || sync_helper_images(dir) || sync_files())
+	if (dc.encoded != dc.post.fg_data_bytes || !dc.stats || dc.written != dc.result.bytes || bfd_flush_images() || sync_helper_images(dir) || sync_files())
 		goto fail;
 	if (dc_scan_stats.trace)
 		dc.post.sync_end_ns = dc_now();
@@ -1407,14 +1662,18 @@ int dc_complete(int error)
 {
 	int dir;
 
+	if (dc.control >= 0) {
+		close(dc.control);
+		dc.control = -1;
+	}
 	if (!error && dc.resident) {
 		struct dc_meta *h = dc.meta;
 
 		h->current = dc.current;
-		h->parent = dc.parent;
 		h->inventory_ns = dc.published;
-		h->incremental = dc.incremental;
-		h->parent_generation = dc.incremental ? dc.key.generation - 1 : 0;
+#define COPY_DISK(name) h->name = dc.post.name;
+		DC_DISK_FIELDS(COPY_DISK)
+#undef COPY_DISK
 		h->magic = DC_MS_MAGIC;
 	}
 	if (!error) {
@@ -1469,9 +1728,9 @@ static void report(void)
 		       (unsigned long long)dc.key.generation, (unsigned long long)dc.key.epoch,
 		       dc.host DC_PRE_FIELDS(DC_PRE));
 		pr_msg("DSA_POST_THAW generation=%llu epoch=%llu dump_pid=%d" DC_POST_FIELDS(DC_LABEL)
-		       " inventory_ns=%llu resident=%d trace=%d\n",
+		       " inventory_ns=%llu resident=%d trace=%d fg_backend=%d\n",
 		       (unsigned long long)dc.key.generation, (unsigned long long)dc.key.epoch,
-		       dc.host DC_POST_FIELDS(DC_POST), (unsigned long long)dc.published, dc.resident, dc_scan_stats.trace);
+		       dc.host DC_POST_FIELDS(DC_POST), (unsigned long long)dc.published, dc.resident, dc_scan_stats.trace, dc.backend);
 #undef DC_LABEL
 #undef DC_PRE
 #undef DC_POST

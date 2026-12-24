@@ -868,6 +868,7 @@ static int open_page_local_xfer(struct page_xfer *xfer, int fd_type, unsigned lo
 	xfer->pi = open_pages_image(O_DUMP, xfer->pmi, &pages_id);
 	if (!xfer->pi)
 		goto err_pmi;
+	xfer->pages_id = pages_id;
 
 	/*
 	 * Buffered by default. O_DIRECT (--image-io-mode=direct) is enabled

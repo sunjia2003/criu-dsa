@@ -13,6 +13,9 @@
 #include "cr_options.h"
 #include "servicefd.h"
 #include "pagemap.h"
+#include "dsa-compare.h"
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include "restorer.h"
 #include "rst-malloc.h"
 #include "page-xfer.h"
@@ -204,7 +207,9 @@ static void skip_pagemap_pages(struct page_read *pr, unsigned long len)
 		return;
 
 	if (pagemap_present(pr->pe)) {
-		if (!pr->pe->blocks || !pr->pe->blocks->n_block_sizes) {
+		if (pr->pe->flags & PE_DSA_FG) {
+			pr->fg_pos += len / PAGE_SIZE;
+		} else if (!pr->pe->blocks || !pr->pe->blocks->n_block_sizes) {
 			pr->pi_off += len;
 		} else if (pr->blk.block_idx == 0 &&
 			   pr->blk.block_offset == 0 &&
@@ -259,6 +264,8 @@ static void skip_pagemap_pages(struct page_read *pr, unsigned long len)
 
 static int seek_pagemap(struct page_read *pr, unsigned long vaddr)
 {
+	if (pr->fg_chain && vaddr < pr->cvaddr)
+		pr->reset(pr);
 	if (!pr->pe)
 		goto adv;
 
@@ -939,6 +946,8 @@ int pagemap_enqueue_iovec(struct page_read *pr, void *buf, unsigned long len, st
 		return -1;
 	}
 
+	if (pr->fg_chain)
+		return -1;
 	if (!pr->pe || !pr->pe->blocks)
 		return pagemap_enqueue_iovec_one(pr, buf, len, to,
 						VMA_IO_UNCOMPRESSED);
@@ -1623,13 +1632,80 @@ static int maybe_read_page_remote(struct page_read *pr, unsigned long vaddr, uns
 	return ret;
 }
 
+/* Data records are packed, including odd-sized page tails. Do not cast
+ * unaligned fragment headers to native structures. Validate before copying. */
+static int fg_record(const struct page_read *pr, const struct fg_index *r, uint64_t addr, void *dst)
+{
+	struct fg_fragment f[DC_PATCH_MAX];
+	unsigned int i, pos, prev = 0;
+	const unsigned char *data;
+
+	if (r->magic != FG_INDEX_MAGIC || r->address != addr || r->offset > pr->fg_bytes ||
+	    r->bytes > pr->fg_bytes - r->offset)
+		return -1;
+	if (r->kind == DC_FG_PARENT)
+		return r->count || r->bytes || !pr->parent ? -1 : 0;
+	if (r->kind == DC_FG_FULL) {
+		if (r->count || r->bytes != 4096)
+			return -1;
+		if (dst)
+			memcpy(dst, pr->fg_data + r->offset, 4096);
+		return 0;
+	}
+	pos = r->count * sizeof(*f);
+	if (r->kind != DC_FG_PATCH || !pr->parent || !r->count || r->count > DC_PATCH_MAX || pos > r->bytes)
+		return -1;
+	data = pr->fg_data + r->offset;
+	memcpy(f, data, pos);
+	for (i = 0; i < r->count; i++) {
+		unsigned int off = f[i].offset, n = f[i].length;
+
+		if (off < prev || off >= 4096 || n != dc_patch_len(off) || pos + n > r->bytes)
+			return -1;
+		if (dst)
+			memcpy(dst + off, data + pos, n);
+		prev = off + n;
+		pos += n;
+	}
+	return pos == r->bytes ? 0 : -1;
+}
+
+static int read_fg_pages(struct page_read *pr, unsigned long addr, unsigned long nr, void *buf)
+{
+	unsigned long i = 0;
+
+	if (!pr->fg_index || pr->fg_pos > pr->fg_nr || nr > pr->fg_nr - pr->fg_pos)
+		return -1;
+	while (i < nr) {
+		const struct fg_index *r = pr->fg_index + pr->fg_pos + i;
+		unsigned long count = 1, j;
+
+		if (r->kind != DC_FG_FULL) {
+			while (i + count < nr && r[count].kind != DC_FG_FULL)
+				count++;
+			/* Synchronous all the way down. No deferred parent read may
+			 * overwrite a patch after we have applied it. */
+			if (read_parent_page(pr, addr + i * 4096, count, buf + i * 4096, 0))
+				return -1;
+		}
+		for (j = 0; j < count; j++, i++)
+			if (fg_record(pr, &r[j], addr + i * 4096, buf + i * 4096))
+				return -1;
+	}
+	pr->fg_pos += nr;
+	return pr->io_complete ? pr->io_complete(pr, addr, nr) : 0;
+}
+
 static int read_pagemap_page(struct page_read *pr, unsigned long vaddr, unsigned long nr, void *buf, unsigned flags)
 {
 	pr_info("pr%lu-%u Read %lx %lu pages\n", pr->img_id, pr->id, vaddr, nr);
 	pagemap_bound_check(pr->pe, vaddr, nr);
 
-	if (pagemap_in_parent(pr->pe)) {
-		if (read_parent_page(pr, vaddr, nr, buf, flags) < 0)
+	if (pr->pe->flags & PE_DSA_FG) {
+		if (read_fg_pages(pr, vaddr, nr, buf) < 0)
+			return -1;
+	} else if (pagemap_in_parent(pr->pe)) {
+		if (read_parent_page(pr, vaddr, nr, buf, pr->fg_chain ? 0 : flags) < 0)
 			return -1;
 	} else {
 		if (pr->maybe_read_page(pr, vaddr, nr, buf, flags) < 0)
@@ -1915,6 +1991,10 @@ static int process_async_reads(struct page_read *pr)
 
 static void close_page_read(struct page_read *pr)
 {
+	if (pr->fg_index)
+		munmap((void *)pr->fg_index, pr->fg_nr * sizeof(*pr->fg_index));
+	if (pr->fg_data)
+		munmap((void *)pr->fg_data, pr->fg_bytes);
 	BUG_ON(!list_empty(&pr->async));
 	/*
 	 * Restore tasks close their page readers before they fork children or
@@ -1953,6 +2033,7 @@ static void close_page_read(struct page_read *pr)
 
 static void reset_pagemap(struct page_read *pr)
 {
+	pr->fg_pos = 0;
 	pr->cvaddr = 0;
 	pr->pi_off = 0;
 	pr->stream_padding = 0;
@@ -2123,6 +2204,11 @@ static int validate_pagemap_entry_layout(PagemapEntry *pe,
 	uint64_t length;
 	uint64_t end;
 
+	if ((pe->flags & PE_DSA_FG) && (PAGE_SIZE != 4096 || !pagemap_present(pe) || pe->blocks ||
+				      (pe->flags & ~(PE_PRESENT | PE_DSA_FG | PE_LAZY)))) {
+		pr_err("Invalid FG pagemap flags or layout\n");
+		return -1;
+	}
 	if (pagemap_payload_aligned(pe) && !pagemap_present(pe)) {
 		pr_err("Aligned payload flag on non-present pagemap entry %#" PRIx64
 		       "\n", pe->vaddr);
@@ -2176,7 +2262,7 @@ static int validate_pages_image_layout(PagemapEntry *pe, off_t *offset)
 	uint64_t payload = 0;
 	size_t i;
 
-	if (!pagemap_present(pe))
+	if (!pagemap_present(pe) || (pe->flags & PE_DSA_FG))
 		return 0;
 
 	if (pagemap_payload_aligned(pe)) {
@@ -2487,6 +2573,13 @@ static int init_pagemaps(struct page_read *pr)
 			goto free_pagemaps;
 		if (validate_pages_image_layout(pe, &pages_offset))
 			goto free_pagemaps;
+		if (pe->flags & PE_DSA_FG) {
+			if (pe->nr_pages > SIZE_MAX / sizeof(struct fg_index) - pr->fg_nr)
+				goto free_pagemaps;
+			pr->fg_nr += pe->nr_pages;
+		}
+		if (pr->fg_nr && pages_offset)
+			goto free_pagemaps;
 	}
 
 	close_image(pr->pmi);
@@ -2553,6 +2646,66 @@ int probe_pages_o_direct(int fd)
 	return 0;
 }
 
+static int open_fg_sidecar_at(int dfd, struct page_read *pr)
+{
+	char name[64];
+	struct stat st;
+	uint64_t end = 0;
+	size_t pos = 0;
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		int fd;
+		void *map = NULL;
+
+		snprintf(name, sizeof(name), "pages-fg-%u.%s", pr->pages_img_id, i ? "dat" : "idx");
+		if (!pr->fg_nr) {
+			/* Never interpret an old bit-3 FG image as aligned pages. */
+			if (!fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT)
+				return -1;
+			continue;
+		}
+		fd = openat(dfd, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+		if (fd < 0)
+			return -1;
+		if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > SIZE_MAX ||
+		    (i ? (uint64_t)st.st_size > pr->fg_nr * 4096ULL :
+			 (uint64_t)st.st_size != pr->fg_nr * sizeof(struct fg_index))) {
+			close(fd);
+			return -1;
+		}
+		if (st.st_size)
+			map = mmap(NULL, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+		close(fd);
+		if (map == MAP_FAILED)
+			return -1;
+		if (i) {
+			pr->fg_bytes = st.st_size;
+			pr->fg_data = map;
+		} else
+			pr->fg_index = map;
+	}
+	if (!pr->fg_nr)
+		return 0;
+	if (fstat(img_raw_fd(pr->pi), &st) || st.st_size)
+		return -1;
+	for (i = 0; i < pr->nr_pmes; i++) {
+		PagemapEntry *pe = pr->pmes[i];
+		uint64_t j;
+
+		if (!(pe->flags & PE_DSA_FG))
+			continue;
+		for (j = 0; j < pe->nr_pages; j++, pos++) {
+			const struct fg_index *r = &pr->fg_index[pos];
+
+			if (r->offset != end || fg_record(pr, r, pe->vaddr + j * 4096, NULL))
+				return -1;
+			end += r->bytes;
+		}
+	}
+	return pos == pr->fg_nr && end == pr->fg_bytes ? 0 : -1;
+}
+
 int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int pr_flags)
 {
 	int flags, i_typ;
@@ -2599,6 +2752,10 @@ int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int p
 	pr->bunch.iov_base = NULL;
 	pr->pmes = NULL;
 	pr->pieok = false;
+	pr->fg_chain = false;
+	pr->fg_index = NULL;
+	pr->fg_data = NULL;
+	pr->fg_pos = pr->fg_nr = pr->fg_bytes = 0;
 	pr->disable_dedup = false;
 	pr->use_direct = false;
 	pr->streamed = streamed;
@@ -2631,6 +2788,14 @@ int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int p
 		return -1;
 	}
 
+	pr->fg_chain = pr->fg_nr || (pr->parent && pr->parent->fg_chain);
+	if ((pr->fg_chain && (i_typ != CR_FD_PAGEMAP || streamed || remote || (pr_flags & PR_MOD))) ||
+	    (!(pr_flags & PR_PARENT_COVERAGE) && !streamed && !remote && open_fg_sidecar_at(dfd, pr))) {
+		pr_err("Invalid or unsupported FG image for pages-%u\n", pr->pages_img_id);
+		close_page_read(pr);
+		return -1;
+	}
+
 	/* A dump-time range check never reads page data, even for direct output. */
 	if (!(pr_flags & PR_PARENT_COVERAGE)) {
 		int pfd = img_raw_fd(pr->pi);
@@ -2643,7 +2808,7 @@ int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int p
 		 * reader whose own pagemap contains compressed entries; parent
 		 * images may differ from the top inventory's compression mode.
 		 */
-		if (pfd >= 0 && !pr->streamed && opts.image_io_mode == IMAGE_IO_DIRECT &&
+		if (pfd >= 0 && !pr->fg_nr && !pr->streamed && opts.image_io_mode == IMAGE_IO_DIRECT &&
 		    !page_read_has_compressed_entries(pr)) {
 			int direct = probe_pages_o_direct(pfd);
 
@@ -2687,7 +2852,7 @@ int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int p
 	} else {
 		pr->maybe_read_page = maybe_read_page_local_compressed;
 		src = "local";
-		if (!pr->parent && !opts.lazy_pages)
+		if (!pr->fg_chain && !pr->parent && !opts.lazy_pages)
 			pr->pieok = true;
 	}
 

@@ -277,7 +277,7 @@ def check(row):
 
 
 def rows(log):
-    pending = edges = early = None
+    pending = edges = early = post = None
     workers = []
     images = []
     for line in log:
@@ -289,6 +289,10 @@ def rows(log):
             continue
         parts = line.split(name + " ", 1)[1].split()
         if name in ("DSA_PRE_SCAN", "DSA_POST_THAW"):
+            if name == "DSA_POST_THAW" and "fg_backend=" in line:
+                if post is not None:
+                    raise ValueError("duplicate post-thaw record")
+                post = {k:int(v) for k,v in (token.split("=",1) for token in parts)}
             if images:
                 record = dict(token.split("=", 1) for token in parts)
                 fields = PIPE_KEY + (("resident", "trace") if name == "DSA_POST_THAW" else ())
@@ -338,6 +342,18 @@ def rows(log):
                 if images or "pipeline_images" in edges:
                     entry["pipeline"], images = images, []
                 edges = early = None
+                if post is not None:
+                    backend, idx = post["fg_backend"], post["fg_index_bytes"]
+                    if (backend not in range(4) or idx % 24 or
+                        post["whole_bytes"] + idx // 24 * 4096 != entry["bytes"] or
+                        post["whole_bytes"] + idx + post["fg_data_bytes"] != post["page_bytes"] or
+                        (idx and not (backend and entry["incremental"] and
+                            post["ranges_end_ns"] <= post["compare_send_ns"] <=
+                            post["compare_return_ns"] <= post["images_begin_ns"])) or
+                        (not idx and (post["compare_send_ns"] or post["compare_return_ns"]))):
+                        raise ValueError("invalid post-thaw Compare or encoded bytes")
+                    entry["fg_backend"] = backend
+                    post = None
                 check(entry)
                 yield entry
             elif early or images:
@@ -465,7 +481,7 @@ def main():
                 parser.error(f"{log.name}: expected smaps_prefetch={args.expect_smaps_prefetch}, "
                              f"got {r.get('smaps_prefetch', 'missing')}")
             keys = ("mode", "incremental", "fallback", "batch", "window", "move_max", "batch_max", "wqs",
-                    "smaps_prefetch") + SCAN_GROUP
+                    "smaps_prefetch", "fg_backend") + SCAN_GROUP
             requested = r["pipeline"][0]["requested"] if "pipeline" in r else None
             init_early = r["pipeline"][0].get("init_early", 0) if "pipeline" in r else 0
             groups[tuple(r.get(k) for k in keys), requested, init_early, "prefault_ns" in r,

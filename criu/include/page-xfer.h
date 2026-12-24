@@ -20,6 +20,7 @@ extern int cr_page_server(bool daemon_mode, bool lazy_dump, int cfd);
  */
 
 struct page_xfer {
+	u32 pages_id;
 	/* transfers one vaddr:len entry */
 	int (*write_pagemap)(struct page_xfer *self, struct iovec *iov, u32 flags);
 	/* transfers pages related to previous pagemap */

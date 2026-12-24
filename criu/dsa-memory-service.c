@@ -1,6 +1,9 @@
 /* One memory-only worker per CDP task. The control channel carries one
- * APPLY/DONE pair per committed generation. No payload crosses the socket. */
+ * optional COMPARE/COMPARED before the committed APPLY/DONE. No page crosses the socket. */
 #include <errno.h>
+#include <fcntl.h>
+#include "image-desc.h"
+#include "dsa-compare.h"
 #include <limits.h>
 #include <sched.h>
 #include <stdio.h>
@@ -41,15 +44,14 @@ static int env_fd(const char *name)
 	return *end || n < 3 || n > INT_MAX ? -1 : (int)n;
 }
 
-static int apply(struct dc_memory *m, struct dc_store *store, const unsigned char *arena,
-		 const struct dc_meta *h, struct dc_ms_stats *s, const struct rusage *before)
+static int collect(struct dc_memory *m, const unsigned char *arena, const struct dc_meta *h)
 {
 	const struct dc_extent *c = (const void *)(h + 1);
 	const struct dc_update_range *r = (const void *)(arena + h->ranges_offset);
 	uint64_t i, j = 0, used = 0, bytes = 0;
 	const uint64_t off = (const unsigned char *)h - arena;
 
-	if (off < DC_DATA_OFFSET || h->present_bytes > off - DC_DATA_OFFSET)
+	if (off < DC_DATA_OFFSET || h->present_bytes > off - DC_DATA_OFFSET || m->nr)
 		return -1;
 
 	/* Each present run must be covered exactly once in this whole-page mode. */
@@ -57,6 +59,8 @@ static int apply(struct dc_memory *m, struct dc_store *store, const unsigned cha
 		const void *data = NULL;
 		uint64_t n = c[i].end - c[i].start;
 
+		if (c[i].end <= c[i].start || (c[i].type != CR_FD_PAGEMAP && c[i].type != CR_FD_SHMEM_PAGEMAP))
+			return -1;
 		if (c[i].offset) {
 			if (c[i].offset < DC_DATA_OFFSET || c[i].offset % 4096 || j >= h->range_count ||
 			    r[j].type != c[i].type || r[j].id != c[i].id ||
@@ -77,7 +81,50 @@ static int apply(struct dc_memory *m, struct dc_store *store, const unsigned cha
 	}
 	if (used || j != h->range_count || bytes != h->present_bytes)
 		return -1;
-	if (dc_resident_update(m, store, h, arena, s, before))
+	return 0;
+}
+
+static int compare(struct dc_memory *m, struct dc_store *store, struct dc_fg *fg, unsigned char *arena,
+		   const struct dc_meta *h, struct dc_ms_stats *s)
+{
+	struct rusage a, b, c;
+	struct dc_fg_page *results = (void *)(arena + h->results_offset);
+
+	if (getrusage(RUSAGE_THREAD, &a) || collect(m, arena, h) ||
+	    dc_fg_prepare(store, fg, h, arena, results, DC_DATA_OFFSET, CR_FD_PAGEMAP, s) ||
+	    getrusage(RUSAGE_THREAD, &b))
+		return -1;
+	s->compare_begin_ns = now_ns();
+	if (dc_fg_execute(fg, s))
+		return -1;
+	s->compare_end_ns = now_ns();
+	if (getrusage(RUSAGE_THREAD, &c))
+		return -1;
+#define SNAP(prefix, l, r) do { \
+	s->prefix##_user_ns = ns(r.ru_utime) - ns(l.ru_utime); \
+	s->prefix##_sys_ns = ns(r.ru_stime) - ns(l.ru_stime); \
+	s->prefix##_minflt = r.ru_minflt - l.ru_minflt; \
+	s->prefix##_majflt = r.ru_majflt - l.ru_majflt; \
+	s->prefix##_nvcsw = r.ru_nvcsw - l.ru_nvcsw; \
+	s->prefix##_nivcsw = r.ru_nivcsw - l.ru_nivcsw; \
+} while (0)
+	SNAP(compare_prepare, a, b);
+	SNAP(compare, b, c);
+#undef SNAP
+	if (s->fg_parent + s->fg_patch + s->fg_full != h->private_bytes / 4096 ||
+	    s->fg_new + s->fg_limit != s->fg_full)
+		return -1;
+	m->results = results;
+	m->raw = DC_DATA_OFFSET;
+	m->result_count = h->results_count;
+	s->compare_ready_ns = now_ns();
+	return 0;
+}
+
+static int apply(struct dc_memory *m, struct dc_store *store, const unsigned char *arena,
+		 const struct dc_meta *h, struct dc_ms_stats *s, const struct rusage *before)
+{
+	if ((!m->results && collect(m, arena, h)) || dc_resident_update(m, store, h, arena, s, before))
 		return -1;
 	s->coverage_count = h->coverage_count;
 	s->range_count = h->range_count;
@@ -100,12 +147,18 @@ int dc_service_main(void)
 	struct dc_packet p = { .magic = DC_MS_MAGIC, .version = DC_MS_VERSION, .op = DC_STARTED, .key = last };
 	struct dc_identity identity = {};
 	struct stat st;
-	const unsigned char *arena;
+	unsigned char *arena;
+	int mode = dc_backend_id();
+	struct dc_fg fg = {};
+	struct dc_meta pending = {};
+	struct dc_ms_stats compared = {};
 	struct dc_memory m;
 	struct dc_store *store;
 	int ret = -1;
 
-	if (fd < 0 || control < 0 || !off || !last.task || !last.arena || fstat(fd, &st) ||
+	if (mode < 0 || (mode && (!layout || strcmp(layout, "sparse") || dc_fg_conflict() ||
+				    (fcntl(fd, F_GETFL) & O_ACCMODE) != O_RDWR)) ||
+	    fd < 0 || control < 0 || !off || !last.task || !last.arena || fstat(fd, &st) ||
 	    st.st_size != (4LL << 30) || !S_ISREG(st.st_mode) || dc_memory_open(&m, layout, dir) || !m.layout)
 		return -1;
 	store = dc_store_create(&m);
@@ -114,8 +167,9 @@ int dc_service_main(void)
 		dc_memory_close(&m);
 		return -1;
 	}
-	arena = mmap(NULL, st.st_size, PROT_READ, MAP_SHARED, fd, 0);
-	if (arena == MAP_FAILED)
+	arena = mmap(NULL, st.st_size, PROT_READ | (mode ? PROT_WRITE : 0), MAP_SHARED, fd, 0);
+	p.backend = mode;
+	if (arena == MAP_FAILED || (mode && dc_fg_open(&fg, mode)))
 		goto out;
 	p.offset = off;
 	if (send(control, &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p))
@@ -127,22 +181,54 @@ int dc_service_main(void)
 		ssize_t n = recv(control, &p, sizeof(p), MSG_TRUNC);
 
 		if (!n) {
-			ret = 0;
+			ret = pending.magic ? -1 : 0;
 			break;
 		}
 		if (n < 0 && errno == EINTR)
 			continue;
 		if (n != sizeof(p) || p.magic != DC_MS_MAGIC || p.version != DC_MS_VERSION ||
-		    p.op != DC_APPLY || p.offset != off || p.key.task != last.task || p.key.arena != last.arena ||
+		    (p.op != DC_APPLY && p.op != DC_COMPARE) || p.backend != (unsigned int)mode || p.offset != off || p.key.task != last.task || p.key.arena != last.arena ||
 		    (last.generation && p.key.generation != last.generation + 1) || p.key.epoch == last.epoch)
 			break;
-		memset(s, 0, sizeof(*s));
+		if (p.op == DC_COMPARE) {
+			uint64_t recv_ns = now_ns();
+
+			if (!mode || pending.magic || !dc_meta_check(h, off, DC_MS_DESCRIBED) ||
+			    h->layout != m.layout || h->backend != p.backend || !h->results_count ||
+			    memcmp(&p.key, &h->key, sizeof(p.key)) || h->parent_generation != last.generation ||
+			    memcmp(&h->parent, &identity, sizeof(identity)) || !identity.inode ||
+			    h->current.inode || h->inventory_ns || h->stage_end_ns < h->thaw_ns ||
+			    h->compare_send_ns < h->stage_end_ns || h->compare_send_ns > recv_ns ||
+			    p.results_count != h->results_count || p.results_offset != h->results_offset)
+				break;
+			pending = *h;
+			compared = (struct dc_ms_stats){ .compare_recv_ns = recv_ns };
+			p.op = DC_COMPARED;
+			errno = 0;
+			p.error = compare(&m, store, &fg, arena, h, &compared) ? (errno ?: EINVAL) : 0;
+			p.stats = compared;
+			if (send(control, &p, sizeof(p), MSG_NOSIGNAL) != sizeof(p) || p.error)
+				break;
+			continue;
+		}
+		if (!!pending.magic != !!h->results_count ||
+		    (pending.magic && (memcmp(&p.key, &pending.key, sizeof(p.key)) ||
+		      h->results_offset != pending.results_offset || h->results_count != pending.results_count ||
+		      h->ranges_offset != pending.ranges_offset || h->range_count != pending.range_count ||
+		      h->present_bytes != pending.present_bytes || h->private_bytes != pending.private_bytes ||
+		      h->compare_send_ns != pending.compare_send_ns || h->compare_return_ns < compared.compare_ready_ns ||
+		      h->compare_return_ns > h->inventory_ns)))
+			break;
+		*s = compared;
+		pending.magic = 0;
+		compared = (struct dc_ms_stats){};
 		s->update_begin_ns = now_ns();
 		if (getrusage(RUSAGE_THREAD, &before))
 			break;
 		p.op = DC_DONE;
 		p.error = EPROTO;
 		if (dc_meta_valid(h, off) && !memcmp(&p.key, &h->key, sizeof(p.key)) && h->layout == m.layout &&
+		    h->backend == p.backend &&
 		    h->current.inode && h->current.proc && h->inventory_ns &&
 		    (!h->incremental || (last.generation == h->parent_generation &&
 					  !memcmp(&h->parent, &identity, sizeof(identity))))) {
@@ -187,6 +273,7 @@ int dc_service_main(void)
 
 	}
 out:
+	dc_fg_close(&fg);
 	dc_store_destroy(store);
 	if (arena != MAP_FAILED)
 		munmap((void *)arena, st.st_size);

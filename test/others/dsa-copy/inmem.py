@@ -23,6 +23,7 @@ class Extent(c.Structure):
 
 class Store(c.Structure):
     _fields_ = [('layout', c.c_int), ('dir', c.c_int), ('runs', c.c_void_p),
+                ('results', c.c_void_p), ('raw', U), ('result_count', U),
                 ('nr', c.c_size_t), ('cap', c.c_size_t)] + [
         (x, U) for x in ('total', 'present', 'inherited', 'moved', 'inserted', 'removed')]
 

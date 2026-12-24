@@ -154,6 +154,10 @@ struct page_read {
 	struct cr_img *pmi;
 	struct cr_img *pi;
 	uint32_t pages_img_id;
+	bool fg_chain;
+	size_t fg_pos, fg_nr, fg_bytes;
+	const struct fg_index *fg_index;
+	const unsigned char *fg_data;
 
 	/* Current pagemap we are on */
 	PagemapEntry *pe;
@@ -286,6 +290,19 @@ static inline bool page_read_has_parent(struct page_read *pr)
 #define PE_PARENT  (1 << 0) /* pages are in parent snapshot */
 #define PE_LAZY	   (1 << 1) /* pages can be lazily restored */
 #define PE_PRESENT (1 << 2) /* pages are present in pages*img */
+#define PE_DSA_FG (1 << 4) /* local, private only. Legacy FG bit 3 is ambiguous. */
+#define FG_INDEX_MAGIC 0x46470001U
+struct fg_index {
+	uint64_t address, offset;
+	uint32_t magic;
+	uint16_t bytes;
+	uint8_t kind, count;
+};
+struct fg_fragment {
+	uint16_t offset, length;
+};
+_Static_assert(sizeof(struct fg_index) == 24 && sizeof(struct fg_fragment) == 4, "FG version 1 layout");
+
 #define PE_PAYLOAD_ALIGNED (1 << 3) /* payload starts at a page boundary */
 
 static inline bool pagemap_in_parent(PagemapEntry *pe)
