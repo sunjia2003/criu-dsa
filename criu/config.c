@@ -761,6 +761,7 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 		{ "lsm-mount-context", required_argument, 0, 1099 },
 		{ "network-lock", required_argument, 0, 1100 },
 		{ "image-io-mode", required_argument, 0, 1101 },
+		{ "dsa-inmem-dir", required_argument, 0, 1106 },
 		BOOL_OPT("mntns-compat-mode", &opts.mntns_compat_mode),
 		BOOL_OPT("unprivileged", &opts.unprivileged),
 		BOOL_OPT("ghost-fiemap", &opts.ghost_fiemap),
@@ -1159,6 +1160,9 @@ int parse_options(int argc, char **argv, bool *usage_error, bool *has_exec_cmd, 
 				return 1;
 			}
 			break;
+		case 1106:
+			SET_CHAR_OPTS(dsa_inmem_dir, optarg);
+			break;
 		case 1101:
 			if (parse_image_io_mode(&opts, optarg))
 				return 2;
@@ -1210,6 +1214,12 @@ int check_stream_conflicts(void)
 
 int check_options(void)
 {
+	if (opts.dsa_inmem_dir && (opts.mode != CR_RESTORE || opts.dsa_inmem_dir[0] != '/' ||
+				    opts.stream || opts.lazy_pages || opts.auto_dedup || opts.use_page_server)) {
+		pr_err("--dsa-inmem-dir requires local restore with an absolute sparse store path\n");
+		return 1;
+	}
+
 	/*
 	 * --compress-acceleration (CLI) or compress_acceleration (RPC) on
 	 * their own imply block compression. Resolve that here rather

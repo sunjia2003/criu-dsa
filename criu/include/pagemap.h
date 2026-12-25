@@ -154,6 +154,7 @@ struct page_read {
 	struct cr_img *pmi;
 	struct cr_img *pi;
 	uint32_t pages_img_id;
+	struct dc_reader *resident;
 	bool fg_chain;
 	size_t fg_pos, fg_nr, fg_bytes;
 	const struct fg_index *fg_index;

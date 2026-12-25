@@ -155,10 +155,60 @@ def test(lib, folder, layout):
     print(layout, 'PASS: 108 generations, including 101 mixed edits; invalid parent and missing file rejected')
 
 
+def test_reader(lib, folder):
+    lib.dc_reader_open.argtypes = [c.c_char_p, c.c_int, U, U, U]
+    lib.dc_reader_open.restype = c.c_void_p
+    lib.dc_reader_read.argtypes = [c.c_void_p, U, c.c_void_p, c.c_size_t]
+    lib.dc_reader_sync.argtypes = [c.c_void_p]
+    lib.dc_reader_close.argtypes = [c.c_void_p]
+    lib.dc_reader_close.restype = None
+    images = folder / 'images'
+    images.mkdir()
+    inventory = images / 'inventory.img'
+    inventory.touch()
+    store = folder / 'store'
+    store.mkdir(mode=0o700)
+    fd = os.open(images, os.O_DIRECTORY)
+    m = Store()
+    assert not lib.dc_memory_open(m, b'sparse', os.fsencode(store))
+
+    def reader(size=2*PAGE):
+        return lib.dc_reader_open(os.fsencode(store), fd, 9, 42, size)
+
+    try:
+        st = inventory.stat()
+        current = Identity(55, st.st_dev, st.st_ino)
+        data = [payload((9, 42, n), 1) for n in (3, 4)]
+        for i, raw in enumerate(data):
+            e = Extent(9, 42, 4*i*PAGE, 4*(i+1)*PAGE, (3+i)*PAGE, (4+i)*PAGE, 0)
+            assert not lib.dc_memory_add(m, e, raw)
+        assert not lib.dc_memory_update(m, None, current)
+        assert not reader(PAGE)
+        inventory.rename(images / 'previous')
+        inventory.touch()
+        assert not reader()
+        (images / 'previous').replace(inventory)
+        r = reader()
+        buf = c.create_string_buffer(2*PAGE)
+        assert r and not lib.dc_reader_read(r, 3*PAGE, buf, len(buf))
+        assert buf.raw == b''.join(data) and not lib.dc_reader_sync(r)
+        assert lib.dc_reader_read(r, 2*PAGE, buf, PAGE) < 0
+        (store / 'index').unlink()
+        assert lib.dc_reader_sync(r) < 0
+        lib.dc_reader_close(r)
+        assert not reader()
+    finally:
+        lib.dc_memory_close(m)
+        os.close(fd)
+    print('resident reader PASS: cross-VMA, missing range, wrong size, stale inventory and update race')
+
+
 def main():
     assert __debug__
     with tempfile.TemporaryDirectory() as build:
         lib = library(build)
+        with tempfile.TemporaryDirectory(dir='/dev/shm') as tmp:
+            test_reader(lib, Path(tmp))
         byte = Path(build) / 'byte'
         subprocess.run(['cc', '-D_GNU_SOURCE', '-O2', '-Wall', '-Wextra', '-Werror',
                         '-iquote', ROOT, '-iquote', ROOT / 'criu/include',

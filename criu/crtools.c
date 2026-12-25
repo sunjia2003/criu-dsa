@@ -406,6 +406,7 @@ usage:
 	       "                        restore making it the parent of the restored process\n"
 	       "  --freeze-cgroup       use cgroup freezer to collect processes\n"
 	       "  --weak-sysctls        skip restoring sysctls that are not available\n"
+	       "  --dsa-inmem-dir DIR   restore pages from the matching sparse tmpfs checkpoint\n"
 	       "  --lazy-pages          restore pages on demand\n"
 	       "                        this requires running a second instance of criu\n"
 	       "                        in lazy-pages mode: 'criu lazy-pages -D DIR'\n"

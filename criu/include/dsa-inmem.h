@@ -6,6 +6,12 @@
 
 #include "dsa-memory-service.h"
 
+struct dc_reader;
+struct dc_reader *dc_reader_open(const char *dir, int images, uint64_t type, uint64_t id, uint64_t bytes);
+int dc_reader_read(struct dc_reader *r, uint64_t addr, void *buf, size_t bytes);
+int dc_reader_sync(struct dc_reader *r);
+void dc_reader_close(struct dc_reader *r);
+
 struct dc_run {
 	struct dc_extent e;
 	const void *data; /* NULL iff the whole interval refers to the parent */

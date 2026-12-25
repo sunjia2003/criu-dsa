@@ -93,7 +93,7 @@ static int transfer(int fd, void *buf, size_t len, uint64_t off, bool write_data
 	return transfer_counted(fd, buf, len, off, write_data, NULL);
 }
 
-int dc_memory_open(struct dc_memory *m, const char *layout, const char *dir)
+static int open_store(struct dc_memory *m, const char *layout, const char *dir, bool writer)
 {
 	struct statfs fs;
 	struct stat st;
@@ -113,7 +113,7 @@ int dc_memory_open(struct dc_memory *m, const char *layout, const char *dir)
 	fd = open(dir, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
 	if (fd < 0)
 		return -1;
-	if (fstat(fd, &st) || fstatfs(fd, &fs) || flock(fd, LOCK_EX | LOCK_NB))
+	if (fstat(fd, &st) || fstatfs(fd, &fs) || (writer && flock(fd, LOCK_EX | LOCK_NB)))
 		return finish_file(fd, -1);
 	if (fs.f_type != TMPFS_MAGIC || st.st_uid != geteuid() || (st.st_mode & 077))
 		return finish_file(fd, invalid(EPERM));
@@ -121,6 +121,11 @@ int dc_memory_open(struct dc_memory *m, const char *layout, const char *dir)
 		return finish_file(fd, invalid(ESTALE));
 	m->dir = fd;
 	return 0;
+}
+
+int dc_memory_open(struct dc_memory *m, const char *layout, const char *dir)
+{
+	return open_store(m, layout, dir, true);
 }
 
 void dc_memory_close(struct dc_memory *m)
@@ -750,6 +755,104 @@ static void vma_name(char name[96], const struct dc_extent *e)
 {
 	snprintf(name, 96, "vma-%" PRIx64 "-%" PRIx64 "-%" PRIx64 "-%" PRIx64,
 		 e->type, e->id, e->base, e->limit);
+}
+
+/* update() unlinks the current index before changing any backing. Hold the
+ * inode through the last read so a concurrent replacement cannot go unnoticed. */
+struct dc_reader {
+	struct dc_memory mem;
+	struct view view;
+	struct dc_extent key, *cached;
+	int index, fd;
+};
+
+void dc_reader_close(struct dc_reader *r)
+{
+	if (r->fd >= 0)
+		close(r->fd);
+	if (r->index >= 0)
+		close(r->index);
+	free(r->view.extents);
+	dc_memory_close(&r->mem);
+	free(r);
+}
+
+struct dc_reader *dc_reader_open(const char *dir, int images, uint64_t type, uint64_t id, uint64_t bytes)
+{
+	struct dc_reader *r = calloc(1, sizeof(*r));
+	struct stat st;
+	uint64_t total = 0;
+
+	if (!r)
+		return NULL;
+	r->fd = r->index = -1;
+	r->key = (struct dc_extent){ .type = type, .id = id };
+	if (open_store(&r->mem, "sparse", dir, false) ||
+	    (r->index = file_at(r->mem.dir, "index", O_RDONLY)) < 0 ||
+	    load_view(&r->mem, NULL, &r->view) ||
+	    fstatat(images, "inventory.img", &st, AT_SYMLINK_NOFOLLOW))
+		goto fail;
+	if (!S_ISREG(st.st_mode) || r->view.h.identity.device != st.st_dev ||
+	    r->view.h.identity.inode != st.st_ino) {
+		errno = ESTALE;
+		goto fail;
+	}
+	for (size_t i = 0; i < r->view.h.nr; i++) {
+		const struct dc_extent *e = &r->view.extents[i];
+
+		if (!image_cmp(e, &r->key))
+			total += e->end - e->start;
+	}
+	if (total == bytes)
+		return r;
+	errno = EINVAL;
+fail:
+	dc_reader_close(r);
+	return NULL;
+}
+
+int dc_reader_read(struct dc_reader *r, uint64_t addr, void *buf, size_t bytes)
+{
+	while (bytes) {
+		struct dc_extent *e = lookup(&r->view, &r->key, addr);
+		size_t n;
+
+		if (!e || e->start > addr)
+			return invalid(ENODATA);
+		if (e != r->cached) {
+			struct stat st;
+			char name[96];
+			off_t hole;
+
+			if (r->fd >= 0)
+				close(r->fd);
+			vma_name(name, e);
+			r->fd = file_at(r->mem.dir, name, O_RDONLY);
+			if (r->fd < 0 || fstat(r->fd, &st))
+				return -1;
+			hole = lseek(r->fd, e->offset, SEEK_HOLE);
+			if ((uint64_t)st.st_size != e->limit - e->base || hole < 0 ||
+			    (uint64_t)hole < e->end - e->base)
+				return invalid(ENODATA);
+			r->cached = e;
+		}
+		n = e->end - addr < bytes ? e->end - addr : bytes;
+		if (transfer(r->fd, buf, n, addr - e->base, false))
+			return -1;
+		addr += n;
+		buf = (char *)buf + n;
+		bytes -= n;
+	}
+	return 0;
+}
+
+int dc_reader_sync(struct dc_reader *r)
+{
+	struct stat st;
+
+	if (fstat(r->index, &st))
+		return -1;
+	return st.st_nlink == 1 ? 0 : invalid(ESTALE);
 }
 
 /* A split/merge changes the VMA owner. Copy only parent-covered bytes, even

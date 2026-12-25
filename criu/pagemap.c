@@ -14,6 +14,7 @@
 #include "servicefd.h"
 #include "pagemap.h"
 #include "dsa-compare.h"
+#include "dsa-inmem.h"
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include "restorer.h"
@@ -941,6 +942,10 @@ int pagemap_enqueue_iovec(struct page_read *pr, void *buf, unsigned long len, st
 	unsigned long done = 0;
 	int ret = 0;
 
+	if (pr->resident) {
+		pr_err("Resident pages cannot be deferred to the file-backed restorer\n");
+		return -1;
+	}
 	if (!len || len % PAGE_SIZE) {
 		pr_err("Invalid pagemap I/O length %lu\n", len);
 		return -1;
@@ -1991,6 +1996,8 @@ static int process_async_reads(struct page_read *pr)
 
 static void close_page_read(struct page_read *pr)
 {
+	if (pr->resident)
+		dc_reader_close(pr->resident);
 	if (pr->fg_index)
 		munmap((void *)pr->fg_index, pr->fg_nr * sizeof(*pr->fg_index));
 	if (pr->fg_data)
@@ -2706,6 +2713,59 @@ static int open_fg_sidecar_at(int dfd, struct page_read *pr)
 	return pos == pr->fg_nr && end == pr->fg_bytes ? 0 : -1;
 }
 
+static int read_resident_page(struct page_read *pr, unsigned long addr, unsigned long nr, void *buf,
+			      unsigned flags)
+{
+	if (dc_reader_read(pr->resident, addr, buf, nr * PAGE_SIZE)) {
+		pr_perror("Missing resident data at %#lx (%lu pages)", addr, nr);
+		return -1;
+	}
+	return 0;
+}
+
+static int sync_resident(struct page_read *pr)
+{
+	if (dc_reader_sync(pr->resident)) {
+		pr_perror("Resident checkpoint changed during restore");
+		return -1;
+	}
+	return 0;
+}
+
+/* Current pagemap supplies the addresses only. Parent references and patches
+ * have already been materialized by APPLY. Never open a disk page source. */
+static int open_resident(int dfd, int type, unsigned long id, struct page_read *pr)
+{
+	PagemapHead *head;
+	uint64_t bytes = 0;
+	int i;
+
+	if (pb_read_one(pr->pmi, &head, PB_PAGEMAP_HEAD) < 0)
+		return -1;
+	pr->pages_img_id = head->pages_id;
+	pagemap_head__free_unpacked(head, NULL);
+	if (init_pagemaps(pr))
+		return -1;
+	for (i = 0; i < pr->nr_pmes; i++) {
+		PagemapEntry *pe = pr->pmes[i];
+
+		if (pe->blocks || (pe->flags != PE_PARENT && (pe->flags & ~(PE_LAZY | PE_DSA_FG)) != PE_PRESENT)) {
+			pr_err("Unsupported resident pagemap flags %#x\n", pe->flags);
+			return -1;
+		}
+		pe->flags = PE_PRESENT;
+		bytes += pagemap_len(pe);
+	}
+	pr->fg_nr = 0;
+	pr->resident = dc_reader_open(opts.dsa_inmem_dir, dfd, type, id, bytes);
+	if (!pr->resident) {
+		pr_perror("Cannot open matching sparse checkpoint for %lu", id);
+		return -1;
+	}
+	pr_info("Resident checkpoint type=%d id=%lu bytes=%" PRIu64 "\n", type, id, bytes);
+	return 0;
+}
+
 int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int pr_flags)
 {
 	int flags, i_typ;
@@ -2751,6 +2811,8 @@ int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int p
 	pr->bunch.iov_len = 0;
 	pr->bunch.iov_base = NULL;
 	pr->pmes = NULL;
+	pr->pi = NULL;
+	pr->resident = NULL;
 	pr->pieok = false;
 	pr->fg_chain = false;
 	pr->fg_index = NULL;
@@ -2768,7 +2830,20 @@ int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int p
 
 	if (empty_image(pr->pmi)) {
 		close_image(pr->pmi);
+		if (opts.dsa_inmem_dir) {
+			pr_err("Missing pagemap for resident image %lu\n", img_id);
+			return -1;
+		}
 		return 0;
+	}
+
+	if (opts.dsa_inmem_dir) {
+		if (PAGE_SIZE != 4096 || remote || streamed || (pr_flags & (PR_MOD | PR_PARENT_COVERAGE)) ||
+		    open_resident(dfd, i_typ, img_id, pr)) {
+			close_page_read(pr);
+			return -1;
+		}
+		goto setup;
 	}
 
 	if (!(pr_flags & PR_PARENT_COVERAGE) && try_open_parent(dfd, img_id, pr, pr_flags)) {
@@ -2829,6 +2904,7 @@ int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int p
 	if (img_raw_fd(pr->pi) >= 0)
 		posix_fadvise(img_raw_fd(pr->pi), 0, 0, POSIX_FADV_SEQUENTIAL);
 
+setup:
 	pr->read_pages = read_pagemap_page;
 	pr->advance = advance;
 	pr->close = close_page_read;
@@ -2840,7 +2916,11 @@ int open_page_read_at(int dfd, unsigned long img_id, struct page_read *pr, int p
 	pr->id = atomic_inc_return(&ids);
 	pr->img_id = img_id;
 
-	if (remote) {
+	if (pr->resident) {
+		pr->maybe_read_page = read_resident_page;
+		pr->sync = sync_resident;
+		src = "inmem";
+	} else if (remote) {
 		pr->maybe_read_page = maybe_read_page_remote;
 		src = "remote";
 	} else if (pr->streamed && page_read_has_compressed_entries(pr)) {
