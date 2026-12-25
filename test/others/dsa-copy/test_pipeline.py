@@ -39,6 +39,37 @@ def startup(p, early=1):
 
 
 class TestPipeline(unittest.TestCase):
+    def test_balanced(self):
+        row = trace(STREAM, submit=16)
+        p = row["pipeline"][0]
+        counters = dict(copy_sched=2, windows=1, short_windows=0, batch_windows=1,
+                        batch_wd=4, submissions=4, bytes=576*1024, bal_windows=1,
+                        bal_changed=1, bal_swaps=3, bal_before=192*1024, bal_after=144*1024)
+        row.update(**counters, tasks=128)
+        p.update(**counters, copy_effective=2, task_count=128, first_tasks=128, first_bytes=row["bytes"])
+        summary.check(row)
+        self.assertEqual(summary.summarize([row])["max_load_reduction"], .25)
+        for patch in [dict(copy_sched=3), dict(copy_effective=1), dict(bal_windows=0),
+                      dict(bal_changed=2), dict(bal_swaps=5), dict(bal_swaps=2),
+                      dict(bal_after=196*1024), dict(bal_after=123)]:
+            with self.assertRaises(ValueError):
+                summary.check(dict(row, pipeline=[dict(p, **patch)]))
+        with self.assertRaises(ValueError):
+            summary.check(dict(row, batch=1))
+        del p["bal_after"]
+        with self.assertRaises(ValueError):
+            summary.check(row)
+        # Without four queues, retain the request and report the actual policy.
+        row["wqs"] = 3
+        p.update(copy_effective=1)
+        for item in (p, row):
+            item.update(dict.fromkeys(summary.BAL_KEYS, 0))
+        summary.check(row)
+        self.assertIsNone(summary.summarize([row])["max_load_reduction"])
+        p["copy_effective"] = 2
+        with self.assertRaises(ValueError):
+            summary.check(row)
+
     def test_dynamic_batch(self):
         row = trace(STREAM, submit=16)
         row.update(copy_sched=1, windows=1, short_windows=0, batch_windows=1,

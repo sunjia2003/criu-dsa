@@ -191,6 +191,91 @@ static int dc_prefault(struct dc_rpc *a, const struct dc_task *tasks, u32 pos, u
 	return 0;
 }
 
+/* WQs are numbered relative to the starting cursor. Each stripe holds up
+ * to four submission units of s children, including a possible short tail.
+ * Only frozen private sources with disjoint, preassigned destinations. */
+static void dc_balance(struct dc_window *w, u32 n, u32 s, struct dc_result *r)
+{
+	struct dsa_hw_desc *wd = w->copy;
+	long long load[4] = {};
+	u32 i = 0, q, h, base, changed = 0, varying = 0;
+
+	for (q = 0; i < n; q = (q + 1) & 3) {
+		u32 end = i + s;
+
+		for (; i < end && i < n; i++) {
+			load[q] += wd[i].xfer_size;
+			varying |= wd[i].xfer_size ^ wd[0].xfer_size;
+		}
+	}
+	if (!varying)
+		return;
+	r->bal_windows++;
+	for (;;) {
+		u32 l = 0, hi = 0, lo = 0, len;
+		u64 src, dst;
+		struct dc_fault fault;
+		long long gap, best, delta = 0;
+
+		h = 0;
+		for (q = 1; q < 4; q++) {
+			if (load[q] > load[h])
+				h = q;
+			if (load[q] < load[l])
+				l = q;
+		}
+		if (!changed)
+			r->bal_before += load[h];
+		best = gap = load[h] - load[l];
+		if (changed == 4 || gap <= 4096)
+			break;
+		/* Pair only equal ordinals. Stop at the first exact match. */
+		for (base = 0; base < n && best; base += 4 * s) {
+			u32 a = base + h * s, b = base + l * s;
+
+			for (i = 0; i < s && a < n && b < n; i++, a++, b++) {
+				long long d = (long long)wd[a].xfer_size - wd[b].xfer_size;
+				long long diff;
+
+				if (d <= 0 || d >= gap)
+					continue;
+				diff = gap - 2 * d;
+				if (diff < 0)
+					diff = -diff;
+				if (diff < best) {
+					hi = a;
+					lo = b;
+					best = diff;
+					delta = d;
+					if (!best)
+						break;
+				}
+			}
+		}
+		if (!delta)
+			break;
+		/* Keep completion addresses attached to their original slots. */
+		src = wd[hi].src_addr;
+		dst = wd[hi].dst_addr;
+		len = wd[hi].xfer_size;
+		fault = w->fault[hi];
+		wd[hi].src_addr = wd[lo].src_addr;
+		wd[hi].dst_addr = wd[lo].dst_addr;
+		wd[hi].xfer_size = wd[lo].xfer_size;
+		w->fault[hi] = w->fault[lo];
+		wd[lo].src_addr = src;
+		wd[lo].dst_addr = dst;
+		wd[lo].xfer_size = len;
+		w->fault[lo] = fault;
+		load[h] -= delta;
+		load[l] += delta;
+		changed++;
+	}
+	r->bal_after += load[h];
+	r->bal_changed += !!changed;
+	r->bal_swaps += changed;
+}
+
 static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_window *w)
 {
 	struct dc_result *r = &a->result;
@@ -202,10 +287,11 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 	int done = !a->streaming;
 	u64 produced = 0;
 
-	if (a->schedule > DC_BATCH_RR || (a->schedule && !a->streaming))
+	if (a->schedule > DC_BATCH_BALANCED || (a->schedule && !a->streaming))
 		return -1;
 	if (a->streaming && (a->cpu || c->batch || !a->skip_timing))
 		return -1;
+	r->copy_effective = a->schedule == DC_BATCH_BALANCED && c->nr_wq != 4 ? DC_BATCH_RR : a->schedule;
 	if (a->cpu) {
 		if (c->nr_wq || c->batch || a->cursor)
 			return -1;
@@ -270,13 +356,17 @@ static int dc_run(struct dc_rpc *a, void *arena, void **portals, struct dc_windo
 		if (a->streaming && !pending) {
 			r->windows++;
 			r->short_windows += n < DC_WINDOW;
-			if (a->schedule == DC_BATCH_RR) {
+			if (r->copy_effective != DC_RR) {
 				u32 share = n / c->nr_wq;
+				u64 total = produced - start_bytes;
 
 				if (step > share)
 					step = share;
-				use_batch = step >= 2 && produced - start_bytes <= (u64)n * 16384;
+				use_batch = step >= 2 && total <= (u64)n * 16384;
 				r->batch_windows += use_batch;
+				if (r->copy_effective == DC_BATCH_BALANCED && n > 4 &&
+				    total != (u64)n * 4096 && total != (u64)n * c->move_max)
+					dc_balance(w, n, use_batch ? step : 1, r);
 			}
 		}
 		for (i = 0; use_batch && i + 1 < n; i += step) {

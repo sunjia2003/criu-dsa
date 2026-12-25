@@ -13,7 +13,7 @@
 #define DC_BATCH_MAX   32U
 #define DC_MOVE_MAX    (128U << 10)
 
-enum dc_copy_schedule { DC_RR, DC_BATCH_RR };
+enum dc_copy_schedule { DC_RR, DC_BATCH_RR, DC_BATCH_BALANCED };
 
 struct dc_task {
 	u64 src_addr;
@@ -43,6 +43,8 @@ struct dc_result {
 	u64 build_ns, submit_ns, wait_ns, cpu_ns, prefault_ns;
 	u64 copies, batches, submissions, retries, bytes, fault_resubmits;
 	u32 windows, batch_windows, short_windows;
+	u32 copy_effective, bal_windows, bal_changed, bal_swaps;
+	u64 bal_before, bal_after;
 	u32 completed, status;
 	u64 parasite_enter, fd_received, arena_mapped, window_begin, window_mapped;
 	u64 wq_open_end[DC_TRACE_WQS], wq_map_end[DC_TRACE_WQS];

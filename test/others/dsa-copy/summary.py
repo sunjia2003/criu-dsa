@@ -136,23 +136,35 @@ def check_stream(p, row):
 
 
 WINDOW_KEYS = ("windows", "batch_windows", "short_windows")
+BAL_KEYS = ("bal_windows", "bal_changed", "bal_swaps", "bal_before", "bal_after")
 
 
 def check_schedule(p, row, private):
     """Legacy records have no schedule. Fixed Batch may combine retries."""
     if "copy_sched" not in row:
-        if "copy_sched" in p or any(k in p for k in WINDOW_KEYS):
+        if "copy_sched" in p or any(k in p for k in WINDOW_KEYS + BAL_KEYS):
             raise ValueError("unpaired copy schedule")
         return
     sched = row["copy_sched"]
-    if (sched not in (0, 1) or (sched and row["batch"]) or p.get("copy_sched") != sched or
+    if (sched not in (0, 1, 2) or (sched and row["batch"]) or p.get("copy_sched") != sched or
             not all(k in p for k in (*WINDOW_KEYS, "batch_wd"))):
         raise ValueError("invalid copy schedule")
     active = not private or p["active"]
     effective = sched if active else 0
+    if effective == 2 and row["wqs"] != 4:
+        effective = 1
     if private and p.get("copy_effective") != effective:
         raise ValueError("incorrect private strategy")
     n, grouped, short = (p[k] for k in WINDOW_KEYS)
+    if sched == 2 or any(k in p for k in BAL_KEYS):
+        if not all(k in p for k in BAL_KEYS):
+            raise ValueError("missing balance counters")
+        eligible, changed, swaps, before, after = (p[k] for k in BAL_KEYS)
+        if not (0 <= changed <= eligible <= n and changed <= swaps <= 4 * changed and
+                0 <= after <= before <= p["bytes"] and after >= eligible * 8192 and
+                before % 4096 == after % 4096 == 0 and (eligible or not before) and
+                (effective == 2 or not eligible) and (changed or before == after)):
+            raise ValueError("invalid balance counters")
     w, s, g, r = (p[k] for k in ("copy_wd", "submissions", "batch_wd", "fault_resubmits"))
     if not (0 <= grouped <= n and 0 <= short <= n and 0 <= g <= s <= w and 0 <= r <= w):
         raise ValueError("invalid copy counter")
@@ -223,6 +235,10 @@ def check_pipeline(row):
     if "copy_sched" in row:
         if any(sum(p[k] for p in images) != row[k] for k in WINDOW_KEYS):
             raise ValueError("inconsistent window totals")
+        if any(k in row or any(k in p for p in images) for k in BAL_KEYS):
+            if any(k not in row or any(k not in p for p in images) or
+                   sum(p[k] for p in images) != row[k] for k in BAL_KEYS):
+                raise ValueError("inconsistent balance totals")
         if not row["batch"] and sum(p["batch_wd"] for p in images) != row["batch_wd"]:
             raise ValueError("dynamic Batch outside private stream")
     # Host shmem is counted in the dump but is not a private RPC.
@@ -431,6 +447,10 @@ def summarize(group):
     if "copy_sched" in first:
         result["copy_sched"] = first["copy_sched"]
         counts.extend(WINDOW_KEYS)
+        if first["copy_sched"] == 2:
+            counts.extend(BAL_KEYS)
+            before = sum(r["bal_before"] for r in group)
+            result["max_load_reduction"] = 1 - sum(r["bal_after"] for r in group) / before if before else None
     if any(r.get(k) != first.get(k) for r in group for k in SCAN_GROUP):
         raise ValueError("mixed host scan configurations or participation")
     result.update({k: first.get(k) for k in SCAN_GROUP})
